@@ -1,0 +1,5 @@
+(fp_lib_table
+	(version 7)
+	(lib (name "level shifter") (type "KiCad") (uri "${KIPRJMOD}/libs/SN74AVC4T774PW") (options "") (descr ""))
+	(lib (name "esp32c3-supermini") (type "KiCad") (uri "${KIPRJMOD}/libs/esp32c3-supermini/esp32-c3.pretty") (options "") (descr ""))
+)
