@@ -246,12 +246,12 @@ impl<'a> EspSerProg<'a> {
                         //println!("enable drivers");
                         self.power_en.set_low();
                         self.buffer_en.set_low();
-                        Timer::after(Duration::from_millis(200)).await;
+                        Timer::after(Duration::from_millis(500)).await;
                     } else {
                         //println!("disable drivers");
                         self.buffer_en.set_high();
                         self.power_en.set_high();
-                        Timer::after(Duration::from_millis(200)).await;
+                        Timer::after(Duration::from_millis(500)).await;
                     }
 
                     resp = &[S_ACK];
