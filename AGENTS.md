@@ -23,7 +23,7 @@ the conversation.
 Cargo workspace with two crates:
 
 - **root crate `esp-serprog-usb`** — the `no_std` firmware binary
-  `esp-serprog` (`riscv32imc-unknown-none-elf`, nightly toolchain selected in
+  `esp-serprog` (`riscv32imc-unknown-none-elf`, stable toolchain version pinned in
   `rust-toolchain.toml`). The target is preconfigured in `.cargo/config.toml`,
   so plain `cargo` invocations from the repo root build for the device.
 - **`serprog-protocol/`** — `no_std` library with the transport/hardware-agnostic
@@ -43,8 +43,8 @@ cargo runner for the target in `.cargo/config.toml`):
 cargo run --release   # builds and flashes+monitors via `espflash flash --monitor --chip esp32c3`
 ```
 
-CI (`.github/workflows/rust_ci.yml`) runs all four commands above on nightly —
-keep changes clean against all of them.
+CI (`.github/workflows/rust_ci.yml`) runs all four commands above on the
+toolchain from `rust-toolchain.toml` — keep changes clean against all of them.
 
 ## Architecture
 
