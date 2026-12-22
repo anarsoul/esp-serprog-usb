@@ -146,3 +146,10 @@ for the whole write phase. It did not bite in practice — writes are split by t
 - [x] Update `AGENTS.md` (architecture, frequencies, timeouts).
 - [ ] After the first release: turn on GitHub Pages for the `gh-pages` branch
       and try the web installer.
+
+## 9. Hardware files
+
+- [x] Regenerate the gerbers (`schematics/esp-serprog.zip`) from the current
+      KiCad project: they predated R5, the 10K pull-up of `HEADER_IO3` that the
+      schematic, the layout and the BOM have. Not urgent: in practice targets
+      work without the pull-up.

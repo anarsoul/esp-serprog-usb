@@ -29,3 +29,9 @@ test*.bin
 
 # KiCad automatic project backups
 schematics/kicad/esp-serprog-backups/
+
+# KiCad lock and autosave files, and exports that are kept in schematics/
+schematics/kicad/~*.lck
+schematics/kicad/_autosave-*
+schematics/kicad/gerbers/
+schematics/kicad/bom/
