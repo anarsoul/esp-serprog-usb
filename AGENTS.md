@@ -60,13 +60,15 @@ Built on `esp-hal` + `esp-rtos` (embassy executor) async runtime.
   command loop (read command byte, act, respond). It is generic over the
   transport (`embedded_io_async::Read + Write`) and a `ProgrammerHal` trait
   (SPI in-place transfer, set-SPI-frequency returning the *actual* Hz set,
-  driver/power enable including settle delay). Protocol-level failures
+  driver/power enable including settle delay, delay). Protocol-level failures
   (unknown command, zero frequency, unsupported bus, SPI op
   with a zero-length write, an oversize write/read or a failed transfer) are
   reported to the host as NAK — rejected SPI ops drain their payload first to
   keep the stream in sync; `run()` only returns on a transport error (EOF
-  included), and the caller restarts the session. `S_CMD_O_SPIOP` reuses one
-  `spi_buf` for both phases of a full-duplex `transfer_in_place` and
+  included), and the caller restarts the session. If the host goes silent for
+  `COMMAND_TIMEOUT_MS` inside a command, the command is dropped without a
+  response; read arguments with `read_args()` to get this. `S_CMD_O_SPIOP`
+  reuses one `spi_buf` for both phases of a full-duplex `transfer_in_place` and
   overwrites the last TX byte with ACK so ACK + read data go out as one
   contiguous write. Adding a new serprog command means adding both the
   `S_CMD_*` arm *and* updating the `S_CMD_Q_CMDS` capability bitmask (its unit

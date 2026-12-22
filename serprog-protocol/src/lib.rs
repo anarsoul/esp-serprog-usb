@@ -7,6 +7,9 @@
 pub mod spi_clock;
 
 use core::convert::Infallible;
+use core::future::{Future, poll_fn};
+use core::pin::pin;
+use core::task::Poll;
 
 use embedded_io_async::{Read, ReadExactError, Write};
 
@@ -33,6 +36,15 @@ pub const BUS_SPI: u8 = 1 << 3;
 /// Maximum write/read length of a single SPI operation.
 pub const BUF_SIZE: usize = 4096;
 
+/// How long the host may stay silent in the middle of a command before the
+/// command is dropped.
+///
+/// To synchronize, flashrom sends 8 NOPs, stays silent for 1 s and then sends
+/// SYNCNOPs up to 0.5 s apart. If its previous run died mid-command, the NOPs
+/// are consumed as the rest of that command, so the timeout has to expire
+/// within the 1 s pause for the SYNCNOPs to be seen as commands.
+const COMMAND_TIMEOUT_MS: u32 = 700;
+
 /// Error from a [`ProgrammerHal`] operation; reported to the host as a NAK.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HalError;
@@ -51,6 +63,9 @@ pub trait ProgrammerHal {
     /// Enable/disable target power and bus buffers, including any settle
     /// delay the hardware needs.
     async fn set_output_drivers(&mut self, enable: bool);
+
+    /// Wait for `ms` milliseconds. The future may be dropped early.
+    async fn delay_ms(&mut self, ms: u32);
 }
 
 /// Transport-level error; terminates the session. Recoverable protocol-level
@@ -86,13 +101,42 @@ where
         Self { io, hal }
     }
 
+    /// Fill `buf` with the arguments or payload of the current command.
+    ///
+    /// Returns `false` if the host went silent for [`COMMAND_TIMEOUT_MS`]; any
+    /// received data restarts the timeout. `IO::read` must be cancel safe.
+    async fn read_args(&mut self, buf: &mut [u8]) -> Result<bool, Error<IO::Error>> {
+        let mut filled = 0;
+        while filled < buf.len() {
+            let result = {
+                let mut read = pin!(self.io.read(&mut buf[filled..]));
+                let mut timeout = pin!(self.hal.delay_ms(COMMAND_TIMEOUT_MS));
+                poll_fn(|cx| match read.as_mut().poll(cx) {
+                    Poll::Ready(result) => Poll::Ready(Some(result)),
+                    Poll::Pending => timeout.as_mut().poll(cx).map(|()| None),
+                })
+                .await
+            };
+            match result {
+                None => return Ok(false),
+                Some(Ok(0)) => return Err(Error::UnexpectedEof),
+                Some(Ok(n)) => filled += n,
+                Some(Err(e)) => return Err(Error::Io(e)),
+            }
+        }
+        Ok(true)
+    }
+
     /// Serve serprog commands until the transport fails.
+    ///
+    /// A command whose arguments stop arriving is dropped without a response.
     pub async fn run(&mut self) -> Result<Infallible, Error<IO::Error>> {
         // A single buffer holds both phases of an SPI operation (write_len TX
         // bytes followed by read_len dummy/RX bytes), hence twice BUF_SIZE.
         let mut spi_buf: [u8; BUF_SIZE * 2] = [0; BUF_SIZE * 2];
 
-        loop {
+        'session: loop {
+            // There is no timeout between commands.
             let mut cmd: [u8; 1] = [0];
             self.io.read_exact(&mut cmd).await?;
             let mut resp: &[u8] = &[S_NAK]; // NAK by default
@@ -164,7 +208,9 @@ where
                     // Argument: 8 bit bus mask
                     // Response: ACK if we support the requested bus, else NAK
                     let mut arg: [u8; 1] = [0];
-                    self.io.read_exact(&mut arg).await?;
+                    if !self.read_args(&mut arg).await? {
+                        continue 'session;
+                    }
 
                     if arg[0] == BUS_SPI {
                         resp = &[S_ACK];
@@ -175,7 +221,9 @@ where
                     // Arguments: 3 bytes: write_len, 3 bytes: read_len, write_len bytes of data
                     // Response: ACK + read_len bytes of data
                     let mut arg: [u8; 6] = [0; 6];
-                    self.io.read_exact(&mut arg).await?;
+                    if !self.read_args(&mut arg).await? {
+                        continue 'session;
+                    }
                     let write_len = u32::from_le_bytes([arg[0], arg[1], arg[2], 0]) as usize;
                     let read_len = u32::from_le_bytes([arg[3], arg[4], arg[5], 0]) as usize;
 
@@ -189,11 +237,15 @@ where
                         let mut remaining = write_len;
                         while remaining > 0 {
                             let chunk = remaining.min(spi_buf.len());
-                            self.io.read_exact(&mut spi_buf[..chunk]).await?;
+                            if !self.read_args(&mut spi_buf[..chunk]).await? {
+                                continue 'session;
+                            }
                             remaining -= chunk;
                         }
                     } else {
-                        self.io.read_exact(&mut spi_buf[..write_len]).await?;
+                        if !self.read_args(&mut spi_buf[..write_len]).await? {
+                            continue 'session;
+                        }
                         // spi_buf is reused across commands, so clear the
                         // read-phase dummy TX bytes to avoid clocking out
                         // stale data from a previous transfer.
@@ -218,7 +270,9 @@ where
                     // Response: ACK + 4 bytes actual speed set (little
                     // endian), or NAK if the speed is 0 or setting it failed
                     let mut arg: [u8; 4] = [0; 4];
-                    self.io.read_exact(&mut arg).await?;
+                    if !self.read_args(&mut arg).await? {
+                        continue 'session;
+                    }
                     let requested = u32::from_le_bytes(arg);
 
                     if requested != 0
@@ -234,7 +288,9 @@ where
                     // Argument: 8 bit, 0 - disable, otherwise enable
                     // Response: ACK
                     let mut arg: [u8; 1] = [0];
-                    self.io.read_exact(&mut arg).await?;
+                    if !self.read_args(&mut arg).await? {
+                        continue 'session;
+                    }
                     self.hal.set_output_drivers(arg[0] != 0).await;
 
                     resp = &[S_ACK];
@@ -254,9 +310,7 @@ where
 mod tests {
     extern crate std;
 
-    use core::future::Future;
-    use core::pin::pin;
-    use core::task::{Context, Poll, Waker};
+    use core::task::{Context, Waker};
 
     use embedded_io_async::{ErrorKind, ErrorType};
     use std::vec;
@@ -264,14 +318,17 @@ mod tests {
 
     use super::*;
 
-    /// The mocks below never return `Poll::Pending`, so a single poll with a
-    /// no-op waker is enough to drive a session to completion.
+    /// The mocks below return `Poll::Pending` once per stall, so polling a few
+    /// times with a no-op waker is enough to drive a session to completion.
     fn block_on<F: Future>(fut: F) -> F::Output {
         let mut cx = Context::from_waker(Waker::noop());
-        match pin!(fut).poll(&mut cx) {
-            Poll::Ready(out) => out,
-            Poll::Pending => panic!("mock future should never be pending"),
+        let mut fut = pin!(fut);
+        for _ in 0..10 {
+            if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+                return out;
+            }
         }
+        panic!("mock future is stuck");
     }
 
     #[derive(Debug)]
@@ -297,6 +354,9 @@ mod tests {
     struct MockIo {
         input: Vec<u8>,
         pos: usize,
+        /// Input positions, in ascending order, where the host goes silent:
+        /// the first read there is pending.
+        stalls: Vec<usize>,
         output: Vec<u8>,
     }
 
@@ -305,6 +365,7 @@ mod tests {
             Self {
                 input: input.to_vec(),
                 pos: 0,
+                stalls: Vec::new(),
                 output: Vec::new(),
             }
         }
@@ -316,7 +377,20 @@ mod tests {
 
     impl Read for MockIo {
         async fn read(&mut self, buf: &mut [u8]) -> Result<usize, MockIoError> {
-            let n = buf.len().min(self.input.len() - self.pos);
+            if self.stalls.first() == Some(&self.pos) {
+                self.stalls.remove(0);
+                let mut stalled = true;
+                poll_fn(|_| {
+                    if core::mem::take(&mut stalled) {
+                        Poll::Pending
+                    } else {
+                        Poll::Ready(())
+                    }
+                })
+                .await;
+            }
+            let end = self.stalls.first().copied().unwrap_or(self.input.len());
+            let n = buf.len().min(end - self.pos);
             buf[..n].copy_from_slice(&self.input[self.pos..self.pos + n]);
             self.pos += n;
             Ok(n)
@@ -344,6 +418,8 @@ mod tests {
         /// TX contents of each transfer, captured before the RX overwrite.
         spi_tx_log: Vec<Vec<u8>>,
         driver_calls: Vec<bool>,
+        /// Delays that were actually waited for.
+        delays: Vec<u32>,
     }
 
     impl Default for MockHal {
@@ -355,6 +431,7 @@ mod tests {
                 spi_rx: Vec::new(),
                 spi_tx_log: Vec::new(),
                 driver_calls: Vec::new(),
+                delays: Vec::new(),
             }
         }
     }
@@ -377,10 +454,20 @@ mod tests {
         async fn set_output_drivers(&mut self, enable: bool) {
             self.driver_calls.push(enable);
         }
+
+        async fn delay_ms(&mut self, ms: u32) {
+            self.delays.push(ms);
+        }
     }
 
     fn run_session(input: &[u8], hal: MockHal) -> (Vec<u8>, MockHal) {
-        let mut prog = SerProg::new(MockIo::new(input), hal);
+        run_stalling_session(input, &[], hal)
+    }
+
+    fn run_stalling_session(input: &[u8], stalls: &[usize], hal: MockHal) -> (Vec<u8>, MockHal) {
+        let mut io = MockIo::new(input);
+        io.stalls = stalls.to_vec();
+        let mut prog = SerProg::new(io, hal);
         let err = block_on(prog.run()).unwrap_err();
         assert!(matches!(err, Error::UnexpectedEof));
         (prog.io.output, prog.hal)
@@ -584,5 +671,50 @@ mod tests {
         );
         assert_eq!(out, [S_ACK, S_ACK]);
         assert_eq!(hal.driver_calls, [true, false]);
+    }
+
+    #[test]
+    fn stall_inside_command_drops_it() {
+        let truncated: [&[u8]; 8] = [
+            &[S_CMD_S_BUSTYPE],
+            &[S_CMD_S_PINSTATE],
+            &[S_CMD_S_SPIFREQ],
+            &[S_CMD_S_SPIFREQ, 0x40, 0x42],
+            &[S_CMD_O_SPIOP],
+            &[S_CMD_O_SPIOP, 4, 0, 0],
+            &[S_CMD_O_SPIOP, 4, 0, 0, 0, 0, 0, 0x02, 0x00],
+            // Oversize write: stalls while draining the payload.
+            &[S_CMD_O_SPIOP, 0, 0, 1, 0, 0, 0, 0x02, 0x00],
+        ];
+        for command in truncated {
+            let mut input = command.to_vec();
+            input.push(S_CMD_SYNCNOP);
+            let (out, hal) = run_stalling_session(&input, &[command.len()], MockHal::default());
+            assert_eq!(out, [S_NAK, S_ACK], "{command:?}");
+            assert_eq!(hal.delays, [COMMAND_TIMEOUT_MS], "{command:?}");
+            assert!(hal.spi_tx_log.is_empty());
+            assert!(hal.freq_requests.is_empty());
+            assert!(hal.driver_calls.is_empty());
+        }
+    }
+
+    #[test]
+    fn flashrom_sync_recovers_after_aborted_command() {
+        // An SPI op that lost its payload, 8 NOPs of the next flashrom run,
+        // a pause, then its SYNCNOP.
+        let mut input = vec![S_CMD_O_SPIOP, 0, 0x10, 0, 0, 0, 0];
+        input.extend([S_CMD_NOP; 8]);
+        let pause = input.len();
+        input.push(S_CMD_SYNCNOP);
+        let (out, _) = run_stalling_session(&input, &[pause], MockHal::default());
+        assert_eq!(out, [S_NAK, S_ACK]);
+    }
+
+    #[test]
+    fn stall_between_commands_does_not_time_out() {
+        let input = [S_CMD_NOP, S_CMD_SYNCNOP];
+        let (out, hal) = run_stalling_session(&input, &[0, 1], MockHal::default());
+        assert_eq!(out, [S_ACK, S_NAK, S_ACK]);
+        assert!(hal.delays.is_empty());
     }
 }

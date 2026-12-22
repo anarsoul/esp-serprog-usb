@@ -65,7 +65,11 @@ impl ProgrammerHal for EspHal<'_> {
             self.power_en.set_high();
         }
         // Let the target power rail settle.
-        Timer::after(Duration::from_millis(500)).await;
+        self.delay_ms(500).await;
+    }
+
+    async fn delay_ms(&mut self, ms: u32) {
+        Timer::after(Duration::from_millis(ms.into())).await;
     }
 }
 

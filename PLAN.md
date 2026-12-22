@@ -92,13 +92,14 @@ payload did not), `read_exact` waits forever, and the next flashrom run
 cannot synchronize — its NOP/SYNCNOP bytes get consumed as payload (up to
 4096 bytes).
 
-- [ ] Add a timer abstraction to `serprog-protocol` (a `ProgrammerHal`
+- [x] Add a timer abstraction to `serprog-protocol` (a `ProgrammerHal`
       method or a separate trait) and a timeout between argument/payload
-      bytes (~1 s). On timeout, go back to waiting for a command without
-      sending a response.
-- [ ] Waiting for the *first* byte of a command stays unbounded (except for
+      bytes (700 ms: it must expire within the 1 s pause of flashrom's
+      synchronization). On timeout, go back to waiting for a command
+      without sending a response.
+- [x] Waiting for the *first* byte of a command stays unbounded (except for
       item 5).
-- [ ] Tests: a `MockIo` mode that stalls mid-command; after the timeout the
+- [x] Tests: a `MockIo` mode that stalls mid-command; after the timeout the
       next command is parsed correctly.
 
 ## 5. Target power on failures
