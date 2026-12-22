@@ -6,7 +6,7 @@ edition      = "2024"
 license      = "MIT"
 name         = "esp-serprog-usb"
 rust-version = "1.100"
-version      = "0.1.0"
+version      = "0.1.0-rc1"
 
 [[bin]]
 name = "esp-serprog"
