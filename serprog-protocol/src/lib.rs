@@ -7,11 +7,11 @@
 pub mod spi_clock;
 
 use core::convert::Infallible;
-use core::future::{Future, poll_fn};
+use core::future::{Future, pending, poll_fn};
 use core::pin::pin;
 use core::task::Poll;
 
-use embedded_io_async::{Read, ReadExactError, Write};
+use embedded_io_async::{Read, Write};
 
 pub const S_CMD_NOP: u8 = 0x00;
 pub const S_CMD_Q_IFACE: u8 = 0x01;
@@ -44,6 +44,11 @@ pub const BUF_SIZE: usize = 4096;
 /// are consumed as the rest of that command, so the timeout has to expire
 /// within the 1 s pause for the SYNCNOPs to be seen as commands.
 const COMMAND_TIMEOUT_MS: u32 = 700;
+
+/// How long the host may neither send commands nor read responses while the
+/// output drivers are enabled, before it is considered dead and the target is
+/// powered off.
+const IDLE_TIMEOUT_MS: u32 = 10_000;
 
 /// Error from a [`ProgrammerHal`] operation; reported to the host as a NAK.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,18 +83,33 @@ pub enum Error<E> {
     Io(E),
 }
 
-impl<E> From<ReadExactError<E>> for Error<E> {
-    fn from(err: ReadExactError<E>) -> Self {
-        match err {
-            ReadExactError::UnexpectedEof => Error::UnexpectedEof,
-            ReadExactError::Other(e) => Error::Io(e),
+/// Run `fut`, giving up with `None` after `timeout_ms`, if there is a timeout.
+async fn with_timeout<F: Future, HAL: ProgrammerHal>(
+    fut: F,
+    hal: &mut HAL,
+    timeout_ms: Option<u32>,
+) -> Option<F::Output> {
+    let mut fut = pin!(fut);
+    let mut timeout = pin!(async {
+        match timeout_ms {
+            Some(ms) => hal.delay_ms(ms).await,
+            None => pending().await,
         }
-    }
+    });
+    poll_fn(|cx| match fut.as_mut().poll(cx) {
+        Poll::Ready(out) => Poll::Ready(Some(out)),
+        Poll::Pending => timeout.as_mut().poll(cx).map(|()| None),
+    })
+    .await
 }
 
 pub struct SerProg<IO, HAL> {
     io: IO,
     hal: HAL,
+    drivers_enabled: bool,
+    /// The target was powered off because of [`IDLE_TIMEOUT_MS`], and the host
+    /// hasn't set the driver state since.
+    idle_power_off: bool,
 }
 
 impl<IO, HAL> SerProg<IO, HAL>
@@ -98,25 +118,68 @@ where
     HAL: ProgrammerHal,
 {
     pub fn new(io: IO, hal: HAL) -> Self {
-        Self { io, hal }
+        Self {
+            io,
+            hal,
+            drivers_enabled: false,
+            idle_power_off: false,
+        }
     }
 
     /// Fill `buf` with the arguments or payload of the current command.
     ///
-    /// Returns `false` if the host went silent for [`COMMAND_TIMEOUT_MS`]; any
-    /// received data restarts the timeout. `IO::read` must be cancel safe.
+    /// Returns `false` if the host went silent for [`COMMAND_TIMEOUT_MS`].
     async fn read_args(&mut self, buf: &mut [u8]) -> Result<bool, Error<IO::Error>> {
+        self.read_full(buf, Some(COMMAND_TIMEOUT_MS)).await
+    }
+
+    /// The timeout for waiting for the host between commands.
+    fn idle_timeout(&self) -> Option<u32> {
+        self.drivers_enabled.then_some(IDLE_TIMEOUT_MS)
+    }
+
+    async fn set_output_drivers(&mut self, enable: bool) {
+        self.drivers_enabled = enable;
+        self.idle_power_off = false;
+        self.hal.set_output_drivers(enable).await;
+    }
+
+    /// Power off the target because the host seems to be dead.
+    async fn power_off_idle(&mut self) {
+        self.set_output_drivers(false).await;
+        self.idle_power_off = true;
+    }
+
+    /// Send a response. Returns `false` if the host doesn't read it and the
+    /// idle timeout expires; the rest of the response is dropped then.
+    /// `IO::write` and `IO::flush` must be cancel safe.
+    async fn respond(&mut self, mut resp: &[u8]) -> Result<bool, Error<IO::Error>> {
+        let timeout_ms = self.idle_timeout();
+        while !resp.is_empty() {
+            match with_timeout(self.io.write(resp), &mut self.hal, timeout_ms).await {
+                None => return Ok(false),
+                Some(Ok(0)) => return Err(Error::UnexpectedEof),
+                Some(Ok(n)) => resp = &resp[n..],
+                Some(Err(e)) => return Err(Error::Io(e)),
+            }
+        }
+        match with_timeout(self.io.flush(), &mut self.hal, timeout_ms).await {
+            None => Ok(false),
+            Some(result) => result.map(|()| true).map_err(Error::Io),
+        }
+    }
+
+    /// Fill `buf`. Returns `false` if no data arrives for `timeout_ms`; any
+    /// received data restarts the timeout. `IO::read` must be cancel safe.
+    async fn read_full(
+        &mut self,
+        buf: &mut [u8],
+        timeout_ms: Option<u32>,
+    ) -> Result<bool, Error<IO::Error>> {
         let mut filled = 0;
         while filled < buf.len() {
-            let result = {
-                let mut read = pin!(self.io.read(&mut buf[filled..]));
-                let mut timeout = pin!(self.hal.delay_ms(COMMAND_TIMEOUT_MS));
-                poll_fn(|cx| match read.as_mut().poll(cx) {
-                    Poll::Ready(result) => Poll::Ready(Some(result)),
-                    Poll::Pending => timeout.as_mut().poll(cx).map(|()| None),
-                })
-                .await
-            };
+            let read = self.io.read(&mut buf[filled..]);
+            let result = with_timeout(read, &mut self.hal, timeout_ms).await;
             match result {
                 None => return Ok(false),
                 Some(Ok(0)) => return Err(Error::UnexpectedEof),
@@ -130,15 +193,28 @@ where
     /// Serve serprog commands until the transport fails.
     ///
     /// A command whose arguments stop arriving is dropped without a response.
+    /// The target is powered off when the transport fails, or when the host
+    /// goes silent for [`IDLE_TIMEOUT_MS`].
     pub async fn run(&mut self) -> Result<Infallible, Error<IO::Error>> {
+        let result = self.serve().await;
+        if self.drivers_enabled {
+            self.set_output_drivers(false).await;
+        }
+        self.idle_power_off = false;
+        result
+    }
+
+    async fn serve(&mut self) -> Result<Infallible, Error<IO::Error>> {
         // A single buffer holds both phases of an SPI operation (write_len TX
         // bytes followed by read_len dummy/RX bytes), hence twice BUF_SIZE.
         let mut spi_buf: [u8; BUF_SIZE * 2] = [0; BUF_SIZE * 2];
 
         'session: loop {
-            // There is no timeout between commands.
             let mut cmd: [u8; 1] = [0];
-            self.io.read_exact(&mut cmd).await?;
+            if !self.read_full(&mut cmd, self.idle_timeout()).await? {
+                self.power_off_idle().await;
+                continue;
+            }
             let mut resp: &[u8] = &[S_NAK]; // NAK by default
 
             match cmd[0] {
@@ -230,7 +306,14 @@ where
                     // write_len == 0 is rejected because the ACK placement
                     // below needs at least one TX byte (flashrom always sends
                     // at least the opcode).
-                    if write_len == 0 || write_len > BUF_SIZE || read_len > BUF_SIZE {
+                    //
+                    // After an idle power-off the target can't answer, and the
+                    // host has to learn that instead of reading garbage.
+                    if write_len == 0
+                        || write_len > BUF_SIZE
+                        || read_len > BUF_SIZE
+                        || self.idle_power_off
+                    {
                         // Drain the payload the host has already committed to
                         // sending, or its bytes would be parsed as commands
                         // after the NAK.
@@ -291,7 +374,7 @@ where
                     if !self.read_args(&mut arg).await? {
                         continue 'session;
                     }
-                    self.hal.set_output_drivers(arg[0] != 0).await;
+                    self.set_output_drivers(arg[0] != 0).await;
 
                     resp = &[S_ACK];
                 }
@@ -300,8 +383,9 @@ where
                 }
             }
 
-            self.io.write_all(resp).await.map_err(Error::Io)?;
-            self.io.flush().await.map_err(Error::Io)?;
+            if !self.respond(resp).await? {
+                self.power_off_idle().await;
+            }
         }
     }
 }
@@ -357,6 +441,8 @@ mod tests {
         /// Input positions, in ascending order, where the host goes silent:
         /// the first read there is pending.
         stalls: Vec<usize>,
+        /// The host doesn't read the response: the next write is pending.
+        write_stall: bool,
         output: Vec<u8>,
     }
 
@@ -366,9 +452,22 @@ mod tests {
                 input: input.to_vec(),
                 pos: 0,
                 stalls: Vec::new(),
+                write_stall: false,
                 output: Vec::new(),
             }
         }
+    }
+
+    async fn pending_once() {
+        let mut stalled = true;
+        poll_fn(|_| {
+            if core::mem::take(&mut stalled) {
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        })
+        .await
     }
 
     impl ErrorType for MockIo {
@@ -379,15 +478,7 @@ mod tests {
         async fn read(&mut self, buf: &mut [u8]) -> Result<usize, MockIoError> {
             if self.stalls.first() == Some(&self.pos) {
                 self.stalls.remove(0);
-                let mut stalled = true;
-                poll_fn(|_| {
-                    if core::mem::take(&mut stalled) {
-                        Poll::Pending
-                    } else {
-                        Poll::Ready(())
-                    }
-                })
-                .await;
+                pending_once().await;
             }
             let end = self.stalls.first().copied().unwrap_or(self.input.len());
             let n = buf.len().min(end - self.pos);
@@ -399,6 +490,9 @@ mod tests {
 
     impl Write for MockIo {
         async fn write(&mut self, buf: &[u8]) -> Result<usize, MockIoError> {
+            if core::mem::take(&mut self.write_stall) {
+                pending_once().await;
+            }
             self.output.extend_from_slice(buf);
             Ok(buf.len())
         }
@@ -715,6 +809,46 @@ mod tests {
         let input = [S_CMD_NOP, S_CMD_SYNCNOP];
         let (out, hal) = run_stalling_session(&input, &[0, 1], MockHal::default());
         assert_eq!(out, [S_ACK, S_NAK, S_ACK]);
+        assert!(hal.delays.is_empty());
+    }
+
+    /// RDID, reading 3 bytes.
+    const RDID: [u8; 8] = [S_CMD_O_SPIOP, 1, 0, 0, 3, 0, 0, 0x9F];
+
+    #[test]
+    fn idle_host_powers_off_the_target() {
+        let mut input = vec![S_CMD_S_PINSTATE, 1];
+        input.extend(RDID); // answered with a NAK
+        input.push(S_CMD_NOP);
+        input.extend([S_CMD_S_PINSTATE, 1]);
+        input.extend(RDID); // works again
+        let hal = MockHal {
+            spi_rx: vec![0, 0xEF, 0x60, 0x18],
+            ..MockHal::default()
+        };
+        let (out, hal) = run_stalling_session(&input, &[2], hal);
+        assert_eq!(out, [S_ACK, S_NAK, S_ACK, S_ACK, S_ACK, 0xEF, 0x60, 0x18]);
+        assert_eq!(hal.delays, [IDLE_TIMEOUT_MS]);
+        assert_eq!(hal.driver_calls, [true, false, true, false]);
+        assert_eq!(hal.spi_tx_log.len(), 1);
+    }
+
+    #[test]
+    fn unread_response_powers_off_the_target() {
+        let mut io = MockIo::new(&[S_CMD_S_PINSTATE, 1, S_CMD_SYNCNOP]);
+        io.write_stall = true;
+        let mut prog = SerProg::new(io, MockHal::default());
+        block_on(prog.run()).unwrap_err();
+        // The unread ACK is dropped, the next command is answered.
+        assert_eq!(prog.io.output, [S_NAK, S_ACK]);
+        assert_eq!(prog.hal.delays, [IDLE_TIMEOUT_MS]);
+        assert_eq!(prog.hal.driver_calls, [true, false]);
+    }
+
+    #[test]
+    fn transport_error_powers_off_the_target() {
+        let (_, hal) = run_session(&[S_CMD_S_PINSTATE, 1], MockHal::default());
+        assert_eq!(hal.driver_calls, [true, false]);
         assert!(hal.delays.is_empty());
     }
 }

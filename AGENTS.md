@@ -67,7 +67,10 @@ Built on `esp-hal` + `esp-rtos` (embassy executor) async runtime.
   keep the stream in sync; `run()` only returns on a transport error (EOF
   included), and the caller restarts the session. If the host goes silent for
   `COMMAND_TIMEOUT_MS` inside a command, the command is dropped without a
-  response; read arguments with `read_args()` to get this. `S_CMD_O_SPIOP`
+  response; read arguments with `read_args()` to get this. If the drivers are
+  enabled and the host neither sends commands nor reads responses for
+  `IDLE_TIMEOUT_MS`, the target is powered off and SPI ops are NAKed until the
+  next `S_CMD_S_PINSTATE`; a transport error powers it off too. `S_CMD_O_SPIOP`
   reuses one `spi_buf` for both phases of a full-duplex `transfer_in_place` and
   overwrites the last TX byte with ACK so ACK + read data go out as one
   contiguous write. Adding a new serprog command means adding both the
@@ -78,7 +81,9 @@ Built on `esp-hal` + `esp-rtos` (embassy executor) async runtime.
   impl): clock config, heap allocators (a 64 KiB heap in reclaimed RAM plus a
   36 KiB general heap), timer group + `esp-rtos` scheduler start, SPI2 wiring
   (SCK=GPIO7, MISO=GPIO6, MOSI=GPIO5, CS=GPIO10) with DMA, USB Serial/JTAG
-  init, and the active-low `power_en`/`buffer_en` GPIOs (GPIO0/GPIO1).
+  init, and the active-low `power_en`/`buffer_en` GPIOs (GPIO0/GPIO1). A panic
+  is logged and then resets the chip (`custom_halt`), which cuts target power
+  through the pull-ups on these pins.
   `EspHal::set_spi_frequency` computes the clock with `SpiClock` from
   `serprog-protocol/src/spi_clock.rs`: the highest frequency not exceeding the
   request, clamped to 78 125 Hz – 40 MHz, independent of esp-hal's own divider

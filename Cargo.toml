@@ -28,6 +28,7 @@ serprog-protocol = { path = "serprog-protocol" }
 
 esp-alloc = "0.12.0"
 esp-backtrace = { version = "0.21.0", features = [
+  "custom-halt",
   "esp32c3",
   "panic-handler",
   "log-04",

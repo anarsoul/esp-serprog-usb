@@ -83,7 +83,8 @@ Problem: `esp-println` wrote to USB Serial/JTAG when it was connected, i.e.
 into the same channel as the protocol.
 
 - [x] Route logs and backtraces to UART0 (done in item 1 with `esp-log`).
-- [ ] Verify on hardware that a panic writes nothing to the USB stream.
+- [x] Verify on hardware that a panic writes nothing to the USB stream. (The
+      boot ROM and the bootloader still print there after a reset.)
 
 ## 4. Timeout inside a command
 
@@ -104,16 +105,14 @@ cannot synchronize — its NOP/SYNCNOP bytes get consumed as payload (up to
 
 ## 5. Target power on failures
 
-- [ ] Panic: reset instead of halting forever with `power_en`/`buffer_en`
-      still asserted (`custom-halt` in `esp-backtrace`, or a watchdog).
-- [ ] Session restart in `main.rs`: disable the drivers before the next
-      `run()`.
-- [ ] Check the read error type of `UsbSerialJtag`: if it is `Infallible`,
-      `run()` never returns on hardware and the restart branch is dead —
-      then simplify the code or make the branch meaningful.
-- [ ] Idle timeout: no commands for N seconds while the drivers are enabled —
-      cut power. Decide whether it is wanted (it may get in the way of a
-      "power on and probe" workflow).
+- [x] Panic: reset instead of halting forever with `power_en`/`buffer_en`
+      still asserted (`custom-halt` in `esp-backtrace`).
+- [x] Session restart: `run()` disables the drivers before it returns.
+- [x] `UsbSerialJtag` never reports errors in async mode, so `run()` never
+      returns on hardware; the restart loop in `main.rs` is kept minimal.
+- [x] Idle timeout: 10 s without commands or with an unread response while the
+      drivers are enabled cuts the power. SPI ops are NAKed until the host sets
+      the driver state again.
 
 ## 6. `Q_WRNMAXLEN`
 

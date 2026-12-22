@@ -7,6 +7,7 @@ use esp_alloc as _;
 use esp_backtrace as _;
 use esp_hal::{
     clock::CpuClock,
+    delay::Delay,
     dma_rx_buffer, dma_tx_buffer,
     gpio::{Level, Output, OutputConfig},
     ram,
@@ -14,6 +15,7 @@ use esp_hal::{
         Mode,
         master::{self, SpiDma},
     },
+    system::software_reset,
     time::Rate,
     timer::timg::TimerGroup,
     usb::usb_serial_jtag::{self, UsbSerialJtag},
@@ -73,6 +75,17 @@ impl ProgrammerHal for EspHal<'_> {
     }
 }
 
+/// Called by esp-backtrace after it has logged a panic.
+///
+/// The reset turns `power_en` and `buffer_en` back into inputs, and their
+/// pull-ups cut the power of the target.
+#[unsafe(no_mangle)]
+fn custom_halt() -> ! {
+    // Let UART0 send the rest of the log: 128 bytes at 115200 baud.
+    Delay::new().delay_millis(20);
+    software_reset()
+}
+
 #[esp_rtos::main]
 async fn main(_spawner: Spawner) -> ! {
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
@@ -128,7 +141,8 @@ async fn main(_spawner: Spawner) -> ! {
     let mut prog = SerProg::new(usb_serial, hal);
 
     loop {
-        // run() only returns on a USB transport error; start a new session.
+        // run() only returns on a USB transport error, with the target powered
+        // off. The async USB driver of esp-hal 1.3 never reports any.
         let err = prog.run().await.unwrap_err();
         log::error!("USB I/O error: {:?}; restarting serprog session", err);
     }
