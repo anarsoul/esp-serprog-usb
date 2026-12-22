@@ -136,12 +136,13 @@ for the whole write phase. It did not bite in practice — writes are split by t
 
 ## 8. Documentation and CI
 
-- [ ] `README.md`: what this is, pinout, build and flashing, an example
-      `flashrom -p serprog:dev=/dev/ttyACM0,spispeed=…`, limitations
-      (78 kHz – 40 MHz, SPI only).
-- [ ] `license = "MIT"` in both `Cargo.toml` files.
-- [ ] CI: a separate clippy run with `--tests` on the host target for
+- [x] `README.md`: what this is, installation, usage, limitations, pinout,
+      build.
+- [x] `license = "MIT"` in both `Cargo.toml` files.
+- [x] CI: a separate clippy run with `--tests` on the host target for
       `serprog-protocol`.
-- [ ] CI: publish the firmware binary as an artifact / tagged release.
-- [ ] Update `CLAUDE.md` once everything is done (architecture, frequencies,
-      timeouts).
+- [x] CI: the firmware image as an artifact, releases from `v*` tags, and a web
+      installer.
+- [x] Update `AGENTS.md` (architecture, frequencies, timeouts).
+- [ ] After the first release: turn on GitHub Pages for the `gh-pages` branch
+      and try the web installer.
