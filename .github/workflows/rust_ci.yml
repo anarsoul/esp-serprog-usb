@@ -1,3 +1,5 @@
+# Lints, tests and the firmware image, which is kept as a workflow artifact.
+# release.yml calls this too, so a tag never publishes what CI would reject.
 name: Continuous Integration
 
 on:
@@ -8,9 +10,15 @@ on:
       - "**/README.md"
   pull_request:
   workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  ESPFLASH_VERSION: v4.7.0
+  CARGO_ABOUT_VERSION: 0.9.3
 
 jobs:
   rust-checks:
@@ -20,17 +28,17 @@ jobs:
       fail-fast: false
       matrix:
         action:
-          - command: build
-            args: --release
           - command: fmt
             args: --all -- --check
           - command: clippy
             args: --all-features --workspace -- -D warnings
+          - command: clippy
+            args: -p serprog-protocol --tests --target x86_64-unknown-linux-gnu -- -D warnings
           - command: test
             args: -p serprog-protocol --target x86_64-unknown-linux-gnu
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
       - name: Setup Rust
         # Installs the toolchain described in rust-toolchain.toml.
         run: rustup toolchain install
@@ -38,3 +46,39 @@ jobs:
         uses: Swatinem/rust-cache@v2
       - name: Run command
         run: cargo ${{ matrix.action.command }} ${{ matrix.action.args }}
+
+  firmware:
+    name: Firmware
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+      - name: Setup Rust
+        run: rustup toolchain install
+      - name: Enable caching
+        uses: Swatinem/rust-cache@v2
+      - name: Install espflash and cargo-about
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          curl -sSfL -o "$RUNNER_TEMP/espflash.zip" \
+            "https://github.com/esp-rs/espflash/releases/download/${ESPFLASH_VERSION}/espflash-x86_64-unknown-linux-gnu.zip"
+          unzip -q "$RUNNER_TEMP/espflash.zip" espflash -d "$HOME/.local/bin"
+          chmod +x "$HOME/.local/bin/espflash"
+          curl -sSfL "https://github.com/EmbarkStudios/cargo-about/releases/download/${CARGO_ABOUT_VERSION}/cargo-about-${CARGO_ABOUT_VERSION}-x86_64-unknown-linux-musl.tar.gz" \
+            | tar xz --strip-components=1 -C "$HOME/.local/bin" --wildcards '*/cargo-about'
+      - name: Build
+        run: cargo build --release --locked
+      - name: Make the image and the list of licenses
+        run: |
+          mkdir images
+          # Bootloader, partition table and application, for offset 0.
+          espflash save-image --chip esp32c3 --merge --skip-padding --flash-size 4mb \
+            target/riscv32imc-unknown-none-elf/release/esp-serprog images/esp-serprog.bin
+          scripts/licenses.sh images/licenses.txt
+          ls -l images
+      - uses: actions/upload-artifact@v6
+        with:
+          name: esp-serprog
+          path: images/
+          if-no-files-found: error

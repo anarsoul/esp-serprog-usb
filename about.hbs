@@ -1,0 +1,34 @@
+esp-serprog-usb: the licenses of what a release is built from
+=============================================================
+
+esp-serprog-usb is licensed under MIT:
+https://github.com/anarsoul/esp-serprog-usb
+
+The firmware image also holds other people's work:
+
+- The Rust crates listed below, each under the license it is listed with. A
+  crate published with no license file of its own is listed under the plain
+  text of its license; its authors are at the address beside its name.
+- The ESP-IDF second-stage bootloader, Copyright Espressif Systems (Shanghai)
+  CO LTD, Apache-2.0: https://github.com/espressif/esp-idf
+
+Overview
+--------
+
+{{#each overview}}
+- {{{name}}} ({{count}})
+{{/each}}
+
+{{#each licenses}}
+------------------------------------------------------------------------
+{{{name}}}
+------------------------------------------------------------------------
+
+Used by:
+{{#each used_by}}
+- {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}} ({{{crate.repository}}}){{/if}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}

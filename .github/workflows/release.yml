@@ -1,0 +1,81 @@
+# A release from a `v*` tag: the firmware goes to a GitHub release and to the
+# web installer on the gh-pages branch, which keeps the earlier releases. A tag
+# with a hyphen (v1.0.0-rc1) makes a pre-release, which the installer skips.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    name: Check the version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: The tag matches Cargo.toml
+        run: |
+          version="$(sed -nE '/^\[package\]/,/^\[\[/s/^version *= *"(.*)"/\1/p' Cargo.toml)"
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME, but Cargo.toml has version $version"
+            exit 1
+          fi
+
+  build:
+    name: Build
+    needs: version
+    uses: ./.github/workflows/rust_ci.yml
+
+  release:
+    name: GitHub release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          name: esp-serprog
+          path: images
+      - name: Name the files after the release
+        run: |
+          mv images/esp-serprog.bin "images/esp-serprog-${GITHUB_REF_NAME}.bin"
+          mv images/licenses.txt "images/esp-serprog-licenses-${GITHUB_REF_NAME}.txt"
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: images/*
+          fail_on_unmatched_files: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          generate_release_notes: true
+          body: |
+            **Install** from the browser at https://anarsoul.github.io/esp-serprog-usb/
+            (Chrome or Edge on a desktop computer), or with espflash:
+
+                espflash write-bin --chip esp32c3 0x0 esp-serprog-${{ github.ref_name }}.bin
+
+            How to use it: [README](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/README.md)
+
+  # After the release, so that the page never offers one that failed.
+  pages:
+    name: Web installer
+    needs: release
+    if: ${{ !contains(github.ref_name, '-') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v6
+        with:
+          name: esp-serprog
+          path: images
+      - name: Put the page together
+        run: scripts/stage-page.sh "$GITHUB_REF_NAME" images/esp-serprog.bin images/licenses.txt site
+      - uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ./site
+          keep_files: true # the earlier releases

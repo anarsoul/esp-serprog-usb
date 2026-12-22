@@ -1,0 +1,12 @@
+# What `cargo about` (scripts/licenses.sh) makes a release's list of licenses
+# from. A dependency under a license not accepted here fails the run: read the
+# license, then add it.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "ISC",         # the riscv crates
+    "Unicode-3.0", # unicode-ident's tables, with MIT OR Apache-2.0
+]
+targets = ["riscv32imc-unknown-none-elf"]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true

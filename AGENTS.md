@@ -23,8 +23,8 @@ the conversation.
 Cargo workspace with two crates:
 
 - **root crate `esp-serprog-usb`** — the `no_std` firmware binary
-  `esp-serprog` (`riscv32imc-unknown-none-elf`, stable toolchain version pinned in
-  `rust-toolchain.toml`). The target is preconfigured in `.cargo/config.toml`,
+  `esp-serprog` (`riscv32imc-unknown-none-elf`, stable toolchain
+  version pinned in `rust-toolchain.toml`). The target is preconfigured in `.cargo/config.toml`,
   so plain `cargo` invocations from the repo root build for the device.
 - **`serprog-protocol/`** — `no_std` library with the transport/hardware-agnostic
   serprog protocol logic. Its unit tests run on the host.
@@ -33,6 +33,7 @@ Cargo workspace with two crates:
 cargo build --release      # firmware, matches CI
 cargo fmt --all -- --check
 cargo clippy --all-features --workspace -- -D warnings
+cargo clippy -p serprog-protocol --tests --target x86_64-unknown-linux-gnu -- -D warnings
 cargo test -p serprog-protocol --target x86_64-unknown-linux-gnu   # host tests
 ```
 
@@ -48,8 +49,19 @@ Logs and panic backtraces go to UART0 (TX = GPIO21, 115200 baud) through
 carries only the serprog stream, so the espflash monitor shows no firmware logs
 over USB.
 
-CI (`.github/workflows/rust_ci.yml`) runs all four commands above on the
+CI (`.github/workflows/rust_ci.yml`) runs all the commands above on the
 toolchain from `rust-toolchain.toml` — keep changes clean against all of them.
+It also keeps the merged flash image as a workflow artifact and fails if a
+dependency has a license that `about.toml` doesn't accept.
+
+## Releases
+
+Pushing a `v*` tag that matches the version in the root `Cargo.toml` runs
+`.github/workflows/release.yml`: CI, a GitHub release, then the web installer
+(`docs/index.html`, ESP Web Tools), which is deployed to the `gh-pages` branch
+next to the images of all releases. `scripts/stage-page.sh` puts the page
+together and tells how to try it locally. Tags with a hyphen (`v1.0.0-rc1`) make
+pre-releases and leave the installer alone.
 
 ## Architecture
 
