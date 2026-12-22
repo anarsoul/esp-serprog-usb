@@ -92,9 +92,10 @@ Built on `esp-hal` + `esp-rtos` (embassy executor) async runtime.
 - **`src/bin/main.rs`** is board bring-up plus `EspHal` (the `ProgrammerHal`
   impl): clock config, timer group + `esp-rtos` scheduler start, SPI2 wiring
   (SCK=GPIO7, MISO=GPIO6, MOSI=GPIO5, CS=GPIO10) with DMA (in place, without
-  copy buffers), USB Serial/JTAG
-  init, and the active-low `power_en`/`buffer_en` GPIOs (GPIO0/GPIO1). A panic
-  is logged and then resets the chip (`custom_halt`), which cuts target power
+  copy buffers), USB Serial/JTAG init (wrapped in `SpinUsb`, which polls the
+  single-packet FIFOs briefly before waiting for an interrupt; this is what the
+  throughput depends on), and the active-low `power_en`/`buffer_en` GPIOs
+  (GPIO0/GPIO1). A panic is logged and then resets the chip (`custom_halt`), which cuts target power
   through the pull-ups on these pins. There is no heap.
   `EspHal::set_spi_frequency` computes the clock with `SpiClock` from
   `serprog-protocol/src/spi_clock.rs`: the highest frequency not exceeding the

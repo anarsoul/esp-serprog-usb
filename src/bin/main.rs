@@ -3,6 +3,7 @@
 
 use embassy_executor::Spawner;
 use embassy_time::{Duration, Timer};
+use embedded_io_async::{ErrorType, Read, Write};
 use esp_backtrace as _;
 use esp_hal::{
     clock::CpuClock,
@@ -13,7 +14,7 @@ use esp_hal::{
         master::{self, SpiDma},
     },
     system::software_reset,
-    time::Rate,
+    time::{Instant, Rate},
     timer::timg::TimerGroup,
     usb::usb_serial_jtag::{self, UsbSerialJtag},
 };
@@ -34,6 +35,51 @@ const MAX_SPI_CLOCK_HZ: u32 = 40_000_000;
 const MAX_SPI_DMA_TRANSFER: usize = 32736;
 // The write and read phases of an SPI operation are a single transfer.
 const _: () = assert!(BUF_SIZE * 2 <= MAX_SPI_DMA_TRANSFER);
+
+/// How long to poll the USB FIFOs before waiting for an interrupt.
+///
+/// A full-speed bus needs about 50 us per 64-byte packet, so within a transfer
+/// the next packet normally makes it in time.
+const USB_SPIN_TIME: esp_hal::time::Duration = esp_hal::time::Duration::from_micros(150);
+
+/// USB Serial/JTAG that polls for a short time before it waits for an
+/// interrupt.
+///
+/// The FIFOs hold a single packet, so the time from the end of one packet to
+/// handling the next one directly limits the throughput. Polling saves an
+/// interrupt, a task wake-up and arming a timeout per packet.
+///
+/// Cancel safe, like the driver: polling neither awaits nor consumes data.
+struct SpinUsb<'d>(UsbSerialJtag<'d, esp_hal::Async>);
+
+/// Poll `ready` until it returns `true` or [`USB_SPIN_TIME`] is over.
+fn spin_until(mut ready: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !ready() && start.elapsed() < USB_SPIN_TIME {}
+}
+
+impl ErrorType for SpinUsb<'_> {
+    type Error = usb_serial_jtag::IoError;
+}
+
+impl Read for SpinUsb<'_> {
+    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
+        spin_until(|| self.0.read_ready());
+        Read::read(&mut self.0, buf).await
+    }
+}
+
+impl Write for SpinUsb<'_> {
+    async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+        spin_until(|| self.0.write_ready());
+        Write::write(&mut self.0, buf).await
+    }
+
+    async fn flush(&mut self) -> Result<(), Self::Error> {
+        spin_until(|| self.0.try_flush());
+        Write::flush(&mut self.0).await
+    }
+}
 
 struct EspHal<'a> {
     // No DMA copy buffers: they are only needed for data outside of internal
@@ -136,7 +182,7 @@ async fn main(_spawner: Spawner) -> ! {
         buffer_en,
         power_en,
     };
-    let mut prog = SerProg::new(usb_serial, hal);
+    let mut prog = SerProg::new(SpinUsb(usb_serial), hal);
 
     loop {
         // run() only returns on a USB transport error, with the target powered
