@@ -21,11 +21,11 @@ From the browser, with Chrome or Edge on a desktop computer:
 **<https://anarsoul.github.io/esp-serprog-usb/>**
 
 Or with [espflash](https://github.com/esp-rs/espflash) and
-`esp-serprog-<version>.bin` from the
+`esp-serprog-v<version>.bin` from the
 [releases](https://github.com/anarsoul/esp-serprog-usb/releases):
 
 ```sh
-espflash write-bin --chip esp32c3 0x0 esp-serprog-<version>.bin
+espflash write-bin --chip esp32c3 0x0 esp-serprog-v<version>.bin
 ```
 
 If the port doesn't show up, hold the **BOOT** button while plugging the module
