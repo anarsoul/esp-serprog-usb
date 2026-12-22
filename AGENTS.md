@@ -70,11 +70,12 @@ Built on `esp-hal` + `esp-rtos` (embassy executor) async runtime.
 - **`serprog-protocol`** owns the protocol: `S_CMD_*`/ACK/NAK constants,
   `BUF_SIZE` (4096, max SPI op length; `Q_WRNMAXLEN` reports 5 less), and `SerProg<IO, HAL>::run()` — the
   command loop (read command byte, act, respond). It is generic over the
-  transport (`embedded_io_async::Read + Write`) and a `ProgrammerHal` trait
-  (SPI in-place transfer, set-SPI-frequency returning the *actual* Hz set,
-  driver/power enable including settle delay, delay). Protocol-level failures
-  (unknown command, zero frequency, unsupported bus, SPI op
-  with a zero-length write, an oversize write/read or a failed transfer) are
+  transport (`embedded_io_async::Read + Write`), a `ProgrammerHal` trait (chip
+  select, SPI in-place transfer, set-SPI-frequency returning the *actual* Hz
+  set, driver/power enable including settle delay) and a `Timer` trait for the
+  timeouts (separate, since a timeout can run during an SPI transfer).
+  Protocol-level failures (unknown command, zero frequency, unsupported bus,
+  SPI op with a zero-length write, an oversize write/read or a failed transfer) are
   reported to the host as NAK — rejected SPI ops drain their payload first to
   keep the stream in sync; `run()` only returns on a transport error (EOF
   included), and the caller restarts the session. If the host goes silent for
@@ -84,15 +85,19 @@ Built on `esp-hal` + `esp-rtos` (embassy executor) async runtime.
   `IDLE_TIMEOUT_MS`, the target is powered off and SPI ops are NAKed until the
   next `S_CMD_S_PINSTATE`; a transport error powers it off too. `S_CMD_O_SPIOP`
   reuses one `spi_buf` for both phases of a full-duplex `transfer_in_place` and
-  overwrites the last TX byte with ACK so ACK + read data go out as one
-  contiguous write. Adding a new serprog command means adding both the
+  overwrites the last TX byte with ACK so ACK + read data go out as
+  contiguous writes. Reads longer than `READ_CHUNK` are split into several
+  transfers under one chip select: a chunk goes to the host while the next one
+  is read. An SPI error after the first chunk can't be NAKed anymore, so it
+  ends the response early. Adding a new serprog command means adding both the
   `S_CMD_*` arm *and* updating the `S_CMD_Q_CMDS` capability bitmask (its unit
   test too). Tests at the bottom of `lib.rs` drive `run()` with scripted mock
   IO/HAL — add cases for any protocol change.
 - **`src/bin/main.rs`** is board bring-up plus `EspHal` (the `ProgrammerHal`
   impl): clock config, timer group + `esp-rtos` scheduler start, SPI2 wiring
-  (SCK=GPIO7, MISO=GPIO6, MOSI=GPIO5, CS=GPIO10) with DMA (in place, without
-  copy buffers), USB Serial/JTAG init (wrapped in `SpinUsb`, which polls the
+  (SCK=GPIO7, MISO=GPIO6, MOSI=GPIO5) with DMA (in place, without copy
+  buffers; the CPU does transfers of up to 64 bytes), CS=GPIO10 as a plain
+  GPIO, USB Serial/JTAG init (wrapped in `SpinUsb`, which polls the
   single-packet FIFOs briefly before waiting for an interrupt; this is what the
   throughput depends on), and the active-low `power_en`/`buffer_en` GPIOs
   (GPIO0/GPIO1). A panic is logged and then resets the chip (`custom_halt`), which cuts target power
@@ -102,8 +107,9 @@ Built on `esp-hal` + `esp-rtos` (embassy executor) async runtime.
   request, clamped to 78 125 Hz – 40 MHz, independent of esp-hal's own divider
   search. The SPI driver itself is placed in IRAM via
   `ESP_HAL_CONFIG_PLACE_SPI_MASTER_DRIVER_IN_RAM` in `.cargo/config.toml`
-  (the command loop is generic cross-crate code, so it can't carry esp-hal's
-  `#[ram]`; throughput is USB-bound anyway).
+  (`#[ram]` has no effect on the body of an `async fn`, so the command loop gets
+  into RAM by being inlined into `poll_in_ram`; check with `nm` that it still is
+  after changing it).
 - `build.rs` is boilerplate from the `esp-hal` project template (adds the
   `linkall.x` linker script and prints friendlier link-error hints); it isn't
   specific to this project's logic.

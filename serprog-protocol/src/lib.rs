@@ -8,6 +8,7 @@ pub mod spi_clock;
 
 use core::convert::Infallible;
 use core::future::{Future, pending, poll_fn};
+use core::ops::Range;
 use core::pin::pin;
 use core::task::Poll;
 
@@ -44,6 +45,16 @@ pub const BUF_SIZE: usize = 4096;
 /// accepted works for both.
 const REPORTED_MAX_WRITE_LEN: usize = BUF_SIZE - 5;
 
+/// Longer reads are split into pieces of this size, and each piece is sent to
+/// the host while the next one is read from the target.
+///
+/// A multiple of the USB packet size (64 bytes), so that the pieces consist of
+/// full packets.
+const READ_CHUNK: usize = 512;
+
+/// Size of a full-speed USB packet.
+const USB_PACKET: usize = 64;
+
 /// How long the host may stay silent in the middle of a command before the
 /// command is dropped.
 ///
@@ -65,7 +76,12 @@ pub struct HalError;
 /// Board-specific operations behind the serprog protocol.
 #[allow(async_fn_in_trait)]
 pub trait ProgrammerHal {
-    /// Full-duplex SPI transfer, in place.
+    /// Assert or release the chip select of the target.
+    fn spi_select(&mut self, select: bool);
+
+    /// Full-duplex SPI transfer, in place. Doesn't touch the chip select: an
+    /// SPI operation may consist of several transfers. Dropping the future
+    /// must stop the transfer.
     async fn spi_transfer_in_place(&mut self, buf: &mut [u8]) -> Result<(), HalError>;
 
     /// Set the fastest SPI clock not exceeding `hz`, or the slowest supported
@@ -76,7 +92,12 @@ pub trait ProgrammerHal {
     /// Enable/disable target power and bus buffers, including any settle
     /// delay the hardware needs.
     async fn set_output_drivers(&mut self, enable: bool);
+}
 
+/// Time source for the protocol timeouts. Separate from [`ProgrammerHal`],
+/// because a timeout can run during an SPI transfer.
+#[allow(async_fn_in_trait)]
+pub trait Timer {
     /// Wait for `ms` milliseconds. The future may be dropped early.
     async fn delay_ms(&mut self, ms: u32);
 }
@@ -92,15 +113,15 @@ pub enum Error<E> {
 }
 
 /// Run `fut`, giving up with `None` after `timeout_ms`, if there is a timeout.
-async fn with_timeout<F: Future, HAL: ProgrammerHal>(
+async fn with_timeout<F: Future, T: Timer>(
     fut: F,
-    hal: &mut HAL,
+    timer: &mut T,
     timeout_ms: Option<u32>,
 ) -> Option<F::Output> {
     let mut fut = pin!(fut);
     let mut timeout = pin!(async {
         match timeout_ms {
-            Some(ms) => hal.delay_ms(ms).await,
+            Some(ms) => timer.delay_ms(ms).await,
             None => pending().await,
         }
     });
@@ -111,24 +132,91 @@ async fn with_timeout<F: Future, HAL: ProgrammerHal>(
     .await
 }
 
-pub struct SerProg<IO, HAL> {
+/// Run both futures to completion. `a` is polled first, and once more after
+/// `b`: if it completed while `b` was busy, this saves a trip through the
+/// executor.
+async fn join<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Output) {
+    let mut a = pin!(a);
+    let mut b = pin!(b);
+    let mut a_out = None;
+    let mut b_out = None;
+    poll_fn(|cx| {
+        for _ in 0..2 {
+            if a_out.is_none()
+                && let Poll::Ready(out) = a.as_mut().poll(cx)
+            {
+                a_out = Some(out);
+            }
+            if b_out.is_none()
+                && let Poll::Ready(out) = b.as_mut().poll(cx)
+            {
+                b_out = Some(out);
+            }
+            if a_out.is_some() && b_out.is_some() {
+                return Poll::Ready(a_out.take().zip(b_out.take()).unwrap());
+            }
+            if b_out.is_none() {
+                break;
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+/// Write all of `data` without flushing. Returns `false` if the host doesn't
+/// read it for `timeout_ms`; the rest of the data is dropped then.
+/// `IO::write` must be cancel safe.
+async fn send<IO: Write, T: Timer>(
+    io: &mut IO,
+    timer: &mut T,
+    mut data: &[u8],
+    timeout_ms: Option<u32>,
+) -> Result<bool, Error<IO::Error>> {
+    while !data.is_empty() {
+        match with_timeout(io.write(data), timer, timeout_ms).await {
+            None => return Ok(false),
+            Some(Ok(0)) => return Err(Error::UnexpectedEof),
+            Some(Ok(n)) => data = &data[n..],
+            Some(Err(e)) => return Err(Error::Io(e)),
+        }
+    }
+    Ok(true)
+}
+
+/// How an SPI operation ended.
+enum SpiOp {
+    /// The part of the buffer that is still to be sent to the host.
+    Done(Range<usize>),
+    /// The first transfer failed, nothing has been sent to the host.
+    Failed,
+    /// A later transfer failed, after the ACK had been sent.
+    Truncated,
+    /// The host doesn't read the response.
+    HostTimeout,
+}
+
+pub struct SerProg<IO, HAL, T> {
     io: IO,
     hal: HAL,
+    timer: T,
     drivers_enabled: bool,
     /// The target was powered off because of [`IDLE_TIMEOUT_MS`], and the host
     /// hasn't set the driver state since.
     idle_power_off: bool,
 }
 
-impl<IO, HAL> SerProg<IO, HAL>
+impl<IO, HAL, T> SerProg<IO, HAL, T>
 where
     IO: Read + Write,
     HAL: ProgrammerHal,
+    T: Timer,
 {
-    pub fn new(io: IO, hal: HAL) -> Self {
+    pub fn new(io: IO, hal: HAL, timer: T) -> Self {
         Self {
             io,
             hal,
+            timer,
             drivers_enabled: false,
             idle_power_off: false,
         }
@@ -161,20 +249,81 @@ where
     /// Send a response. Returns `false` if the host doesn't read it and the
     /// idle timeout expires; the rest of the response is dropped then.
     /// `IO::write` and `IO::flush` must be cancel safe.
-    async fn respond(&mut self, mut resp: &[u8]) -> Result<bool, Error<IO::Error>> {
+    async fn respond(&mut self, resp: &[u8]) -> Result<bool, Error<IO::Error>> {
         let timeout_ms = self.idle_timeout();
-        while !resp.is_empty() {
-            match with_timeout(self.io.write(resp), &mut self.hal, timeout_ms).await {
-                None => return Ok(false),
-                Some(Ok(0)) => return Err(Error::UnexpectedEof),
-                Some(Ok(n)) => resp = &resp[n..],
-                Some(Err(e)) => return Err(Error::Io(e)),
-            }
+        if !send(&mut self.io, &mut self.timer, resp, timeout_ms).await? {
+            return Ok(false);
         }
-        match with_timeout(self.io.flush(), &mut self.hal, timeout_ms).await {
+        match with_timeout(self.io.flush(), &mut self.timer, timeout_ms).await {
             None => Ok(false),
             Some(result) => result.map(|()| true).map_err(Error::Io),
         }
+    }
+
+    /// Perform an SPI operation: send the first `write_len` bytes of `buf` to
+    /// the target and fill the rest from it.
+    async fn spi_op(
+        &mut self,
+        buf: &mut [u8],
+        write_len: usize,
+    ) -> Result<SpiOp, Error<IO::Error>> {
+        self.hal.spi_select(true);
+        let result = self.spi_op_selected(buf, write_len).await;
+        self.hal.spi_select(false);
+        result
+    }
+
+    /// The part of [`Self::spi_op`] with the chip select asserted.
+    async fn spi_op_selected(
+        &mut self,
+        buf: &mut [u8],
+        write_len: usize,
+    ) -> Result<SpiOp, Error<IO::Error>> {
+        let timeout_ms = self.idle_timeout();
+
+        // Together with the ACK, the first piece makes up READ_CHUNK bytes.
+        let mut next_len = buf.len().min(write_len + READ_CHUNK - 1);
+        let mut unsent = 0..0;
+
+        // The first pass has nothing to send yet.
+        while next_len > 0 {
+            let (received, rest) = buf.split_at_mut(unsent.end);
+            let unsent_data = &received[unsent.start..];
+            // Starting a transfer takes the CPU a while. Give the transport a
+            // packet to be busy with in the meantime.
+            let (packet, unsent_data) = unsent_data.split_at(unsent_data.len().min(USB_PACKET));
+            if !send(&mut self.io, &mut self.timer, packet, timeout_ms).await? {
+                return Ok(SpiOp::HostTimeout);
+            }
+            // The transfer is polled first, so it is already running in the
+            // background when the CPU gets busy with the transport.
+            let (transferred, sent) = join(
+                self.hal.spi_transfer_in_place(&mut rest[..next_len]),
+                send(&mut self.io, &mut self.timer, unsent_data, timeout_ms),
+            )
+            .await;
+            if !sent? {
+                return Ok(SpiOp::HostTimeout);
+            }
+            let is_first = unsent.end == 0;
+            if transferred.is_err() {
+                return Ok(if is_first {
+                    SpiOp::Failed
+                } else {
+                    SpiOp::Truncated
+                });
+            }
+            unsent = unsent.end..unsent.end + next_len;
+            if is_first {
+                // The last TX byte has already been clocked out, so it can be
+                // overwritten with ACK to send ACK + read data as contiguous
+                // writes.
+                buf[write_len - 1] = S_ACK;
+                unsent.start = write_len - 1;
+            }
+            next_len = (buf.len() - unsent.end).min(READ_CHUNK);
+        }
+        Ok(SpiOp::Done(unsent))
     }
 
     /// Fill `buf`. Returns `false` if no data arrives for `timeout_ms`; any
@@ -187,7 +336,7 @@ where
         let mut filled = 0;
         while filled < buf.len() {
             let read = self.io.read(&mut buf[filled..]);
-            let result = with_timeout(read, &mut self.hal, timeout_ms).await;
+            let result = with_timeout(read, &mut self.timer, timeout_ms).await;
             match result {
                 None => return Ok(false),
                 Some(Ok(0)) => return Err(Error::UnexpectedEof),
@@ -341,17 +490,19 @@ where
                         // read-phase dummy TX bytes to avoid clocking out
                         // stale data from a previous transfer.
                         spi_buf[write_len..write_len + read_len].fill(0);
-                        if self
-                            .hal
-                            .spi_transfer_in_place(&mut spi_buf[..write_len + read_len])
-                            .await
-                            .is_ok()
+                        match self
+                            .spi_op(&mut spi_buf[..write_len + read_len], write_len)
+                            .await?
                         {
-                            // The last TX byte has already been clocked out,
-                            // so it can be overwritten with ACK to send
-                            // ACK + read data as a single contiguous write.
-                            spi_buf[write_len - 1] = S_ACK;
-                            resp = &spi_buf[write_len - 1..write_len + read_len];
+                            SpiOp::Done(unsent) => resp = &spi_buf[unsent],
+                            SpiOp::Failed => {}
+                            // It's too late for a NAK. End the response early:
+                            // the host must not take garbage for flash data.
+                            SpiOp::Truncated => resp = &[],
+                            SpiOp::HostTimeout => {
+                                self.power_off_idle().await;
+                                continue 'session;
+                            }
                         }
                     }
                 }
@@ -449,8 +600,9 @@ mod tests {
         /// Input positions, in ascending order, where the host goes silent:
         /// the first read there is pending.
         stalls: Vec<usize>,
-        /// The host doesn't read the response: the next write is pending.
-        write_stall: bool,
+        /// The host stops reading after this many bytes: the next write is
+        /// pending once.
+        write_stall: Option<usize>,
         /// The most bytes a single read or write transfers.
         max_chunk: usize,
         /// Fail with an I/O error instead of EOF at the end of the input.
@@ -464,7 +616,7 @@ mod tests {
                 input: input.to_vec(),
                 pos: 0,
                 stalls: Vec::new(),
-                write_stall: false,
+                write_stall: None,
                 max_chunk: usize::MAX,
                 fail_at_end: false,
                 output: Vec::new(),
@@ -507,7 +659,8 @@ mod tests {
 
     impl Write for MockIo {
         async fn write(&mut self, buf: &[u8]) -> Result<usize, MockIoError> {
-            if core::mem::take(&mut self.write_stall) {
+            if self.write_stall.is_some_and(|pos| self.output.len() >= pos) {
+                self.write_stall = None;
                 pending_once().await;
             }
             let n = buf.len().min(self.max_chunk);
@@ -524,14 +677,32 @@ mod tests {
         freq_result: Result<u32, HalError>,
         freq_requests: Vec<u32>,
         spi_result: Result<(), HalError>,
-        /// RX bytes a transfer overwrites the buffer with; positions past the
-        /// end are filled with 0xEE so stale-buffer reuse is detectable.
+        /// RX bytes an SPI operation overwrites the buffer with; positions past
+        /// the end are filled with 0xEE so stale-buffer reuse is detectable.
         spi_rx: Vec<u8>,
-        /// TX contents of each transfer, captured before the RX overwrite.
+        /// TX contents of each SPI operation (from select to deselect),
+        /// captured before the RX overwrite.
         spi_tx_log: Vec<Vec<u8>>,
+        /// Length of each transfer.
+        spi_transfers: Vec<usize>,
+        /// Index of a transfer that fails.
+        spi_fail_at: Option<usize>,
+        selected: bool,
         driver_calls: Vec<bool>,
+        /// Copied from [`MockTimer`] at the end of [`run_stalling_session`].
+        delays: Vec<u32>,
+    }
+
+    #[derive(Default)]
+    struct MockTimer {
         /// Delays that were actually waited for.
         delays: Vec<u32>,
+    }
+
+    impl Timer for MockTimer {
+        async fn delay_ms(&mut self, ms: u32) {
+            self.delays.push(ms);
+        }
     }
 
     impl Default for MockHal {
@@ -542,6 +713,9 @@ mod tests {
                 spi_result: Ok(()),
                 spi_rx: Vec::new(),
                 spi_tx_log: Vec::new(),
+                spi_transfers: Vec::new(),
+                spi_fail_at: None,
+                selected: false,
                 driver_calls: Vec::new(),
                 delays: Vec::new(),
             }
@@ -549,11 +723,26 @@ mod tests {
     }
 
     impl ProgrammerHal for MockHal {
+        fn spi_select(&mut self, select: bool) {
+            assert_ne!(self.selected, select);
+            self.selected = select;
+            if select {
+                self.spi_tx_log.push(Vec::new());
+            }
+        }
+
         async fn spi_transfer_in_place(&mut self, buf: &mut [u8]) -> Result<(), HalError> {
-            self.spi_tx_log.push(buf.to_vec());
+            assert!(self.selected);
+            let tx = self.spi_tx_log.last_mut().unwrap();
+            let start = tx.len();
+            tx.extend_from_slice(buf);
+            self.spi_transfers.push(buf.len());
             self.spi_result?;
+            if self.spi_fail_at == Some(self.spi_transfers.len() - 1) {
+                return Err(HalError);
+            }
             for (i, byte) in buf.iter_mut().enumerate() {
-                *byte = self.spi_rx.get(i).copied().unwrap_or(0xEE);
+                *byte = self.spi_rx.get(start + i).copied().unwrap_or(0xEE);
             }
             Ok(())
         }
@@ -566,10 +755,6 @@ mod tests {
         async fn set_output_drivers(&mut self, enable: bool) {
             self.driver_calls.push(enable);
         }
-
-        async fn delay_ms(&mut self, ms: u32) {
-            self.delays.push(ms);
-        }
     }
 
     fn run_session(input: &[u8], hal: MockHal) -> (Vec<u8>, MockHal) {
@@ -579,9 +764,11 @@ mod tests {
     fn run_stalling_session(input: &[u8], stalls: &[usize], hal: MockHal) -> (Vec<u8>, MockHal) {
         let mut io = MockIo::new(input);
         io.stalls = stalls.to_vec();
-        let mut prog = SerProg::new(io, hal);
+        let mut prog = SerProg::new(io, hal, MockTimer::default());
         let err = block_on(prog.run()).unwrap_err();
         assert!(matches!(err, Error::UnexpectedEof));
+        assert!(!prog.hal.selected);
+        prog.hal.delays = prog.timer.delays;
         (prog.io.output, prog.hal)
     }
 
@@ -751,6 +938,97 @@ mod tests {
         assert_eq!(out, [S_NAK]);
     }
 
+    /// A 4-byte READ command of `read_len` bytes, and what the target answers.
+    fn long_read(read_len: usize) -> (Vec<u8>, Vec<u8>) {
+        let mut input = vec![S_CMD_O_SPIOP, 4, 0, 0];
+        input.extend_from_slice(&(read_len as u32).to_le_bytes()[..3]);
+        input.extend_from_slice(&[0x03, 0x12, 0x34, 0x56]);
+        // The period is not a divisor of the chunk size, so that swapped or
+        // repeated chunks are noticed.
+        let rx = (0..4 + read_len).map(|i| (i % 251) as u8).collect();
+        (input, rx)
+    }
+
+    #[test]
+    fn long_read_is_split_into_chunks() {
+        for (read_len, transfers) in [
+            (READ_CHUNK - 1, vec![READ_CHUNK + 3]),
+            (READ_CHUNK, vec![READ_CHUNK + 3, 1]),
+            (2 * READ_CHUNK - 1, vec![READ_CHUNK + 3, READ_CHUNK]),
+            (2 * READ_CHUNK, vec![READ_CHUNK + 3, READ_CHUNK, 1]),
+        ] {
+            let (input, spi_rx) = long_read(read_len);
+            let hal = MockHal {
+                spi_rx: spi_rx.clone(),
+                ..MockHal::default()
+            };
+            let (out, hal) = run_session(&input, hal);
+            assert_eq!(hal.spi_transfers, transfers);
+            assert_eq!(out[0], S_ACK);
+            assert_eq!(out[1..], spi_rx[4..]);
+        }
+    }
+
+    #[test]
+    fn longest_read_is_a_single_spi_operation() {
+        let (mut input, spi_rx) = long_read(BUF_SIZE);
+        input.push(S_CMD_SYNCNOP);
+        let mut expected = vec![S_ACK];
+        expected.extend_from_slice(&spi_rx[4..]);
+        expected.extend([S_NAK, S_ACK]);
+        for max_chunk in [1, 63, 64, usize::MAX] {
+            let mut io = MockIo::new(&input);
+            io.max_chunk = max_chunk;
+            let hal = MockHal {
+                spi_rx: spi_rx.clone(),
+                ..MockHal::default()
+            };
+            let mut prog = SerProg::new(io, hal, MockTimer::default());
+            block_on(prog.run()).unwrap_err();
+            assert_eq!(prog.io.output, expected);
+            let mut tx = vec![0x03, 0x12, 0x34, 0x56];
+            tx.resize(4 + BUF_SIZE, 0);
+            assert_eq!(prog.hal.spi_tx_log, [tx]);
+            assert!(!prog.hal.selected);
+        }
+    }
+
+    #[test]
+    fn spi_error_in_long_read_truncates_the_response() {
+        let (mut input, spi_rx) = long_read(BUF_SIZE);
+        input.push(S_CMD_SYNCNOP);
+        let hal = MockHal {
+            spi_rx: spi_rx.clone(),
+            spi_fail_at: Some(2),
+            ..MockHal::default()
+        };
+        let (out, hal) = run_session(&input, hal);
+        // Only what was received before the error, then the next command.
+        let mut expected = vec![S_ACK];
+        expected.extend_from_slice(&spi_rx[4..][..2 * READ_CHUNK - 1]);
+        expected.extend([S_NAK, S_ACK]);
+        assert_eq!(out, expected);
+        assert_eq!(hal.spi_transfers.len(), 3);
+    }
+
+    #[test]
+    fn unread_long_response_powers_off_the_target() {
+        let (read, _) = long_read(BUF_SIZE);
+        let mut input = vec![S_CMD_S_PINSTATE, 1];
+        input.extend(read);
+        input.push(S_CMD_SYNCNOP);
+        let mut io = MockIo::new(&input);
+        // In the middle of the response, after the ACK for S_PINSTATE.
+        io.write_stall = Some(1 + READ_CHUNK);
+        let mut prog = SerProg::new(io, MockHal::default(), MockTimer::default());
+        block_on(prog.run()).unwrap_err();
+        assert_eq!(prog.io.output.len(), 1 + READ_CHUNK + 2);
+        assert!(prog.io.output.ends_with(&[S_NAK, S_ACK]));
+        assert_eq!(prog.timer.delays, [IDLE_TIMEOUT_MS]);
+        assert_eq!(prog.hal.driver_calls, [true, false]);
+        assert!(!prog.hal.selected);
+    }
+
     #[test]
     fn spifreq_reports_actual_frequency() {
         let hal = MockHal {
@@ -865,12 +1143,12 @@ mod tests {
     #[test]
     fn unread_response_powers_off_the_target() {
         let mut io = MockIo::new(&[S_CMD_S_PINSTATE, 1, S_CMD_SYNCNOP]);
-        io.write_stall = true;
-        let mut prog = SerProg::new(io, MockHal::default());
+        io.write_stall = Some(0);
+        let mut prog = SerProg::new(io, MockHal::default(), MockTimer::default());
         block_on(prog.run()).unwrap_err();
         // The unread ACK is dropped, the next command is answered.
         assert_eq!(prog.io.output, [S_NAK, S_ACK]);
-        assert_eq!(prog.hal.delays, [IDLE_TIMEOUT_MS]);
+        assert_eq!(prog.timer.delays, [IDLE_TIMEOUT_MS]);
         assert_eq!(prog.hal.driver_calls, [true, false]);
     }
 
@@ -885,7 +1163,7 @@ mod tests {
     fn io_error_ends_the_session() {
         let mut io = MockIo::new(&[S_CMD_S_PINSTATE, 1, S_CMD_O_SPIOP, 4, 0]);
         io.fail_at_end = true;
-        let mut prog = SerProg::new(io, MockHal::default());
+        let mut prog = SerProg::new(io, MockHal::default(), MockTimer::default());
         let err = block_on(prog.run()).unwrap_err();
         assert!(matches!(err, Error::Io(MockIoError)));
         assert_eq!(prog.io.output, [S_ACK]);
@@ -909,7 +1187,7 @@ mod tests {
                 spi_rx: (0..500u32).map(|i| (i / 3) as u8).collect(),
                 ..MockHal::default()
             };
-            let mut prog = SerProg::new(io, hal);
+            let mut prog = SerProg::new(io, hal, MockTimer::default());
             block_on(prog.run()).unwrap_err();
 
             let mut expected = vec![S_ACK, 0x40, 0x42, 0x0F, 0x00, S_ACK];
@@ -918,7 +1196,7 @@ mod tests {
             assert_eq!(prog.io.output, expected, "chunk {max_chunk}");
             assert_eq!(prog.hal.freq_requests, [1_000_000]);
             assert_eq!(prog.hal.spi_tx_log[0][..300], payload);
-            assert!(prog.hal.delays.is_empty());
+            assert!(prog.timer.delays.is_empty());
         }
     }
 }

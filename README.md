@@ -48,7 +48,8 @@ flashrom -p $P -w image.bin     # erase, write and verify
 - `spispeed` selects the SPI clock, 1 MHz by default. The firmware uses the
   highest clock that doesn't exceed the request: 80 MHz divided by an integer,
   from 78.125 kHz to 40 MHz. 35M, for example, gives 26.67 MHz.
-- Reading is limited by USB to about 670 KB/s: a 16 MB chip takes half a minute.
+- Reading is limited by USB to about 750 KB/s: a 16 MB chip takes less than
+  half a minute.
 - The target is powered only while flashrom runs. If flashrom dies, the power
   goes off after 10 s.
 - If the chip isn't detected, or is detected as a different one each time, check

@@ -1,14 +1,20 @@
 #![no_std]
 #![no_main]
 
+use core::{
+    pin::{Pin, pin},
+    task::{Context, Poll},
+};
+
 use embassy_executor::Spawner;
-use embassy_time::{Duration, Timer};
+use embassy_time::Duration;
 use embedded_io_async::{ErrorType, Read, Write};
 use esp_backtrace as _;
 use esp_hal::{
     clock::CpuClock,
     delay::Delay,
     gpio::{Level, Output, OutputConfig},
+    ram,
     spi::{
         Mode,
         master::{self, SpiDma},
@@ -18,7 +24,7 @@ use esp_hal::{
     timer::timg::TimerGroup,
     usb::usb_serial_jtag::{self, UsbSerialJtag},
 };
-use serprog_protocol::{BUF_SIZE, HalError, ProgrammerHal, SerProg, spi_clock::SpiClock};
+use serprog_protocol::{HalError, ProgrammerHal, SerProg, Timer, spi_clock::SpiClock};
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
@@ -29,12 +35,6 @@ const APB_CLOCK_HZ: u32 = 80_000_000;
 /// buffers, which aren't reliable at higher clocks. Requests above this are
 /// clamped rather than rejected.
 const MAX_SPI_CLOCK_HZ: u32 = 40_000_000;
-
-/// The longest transfer esp-hal does in one piece (`MAX_DMA_SIZE` in its
-/// `spi::master::dma`). It splits longer ones, and CS toggles in between.
-const MAX_SPI_DMA_TRANSFER: usize = 32736;
-// The write and read phases of an SPI operation are a single transfer.
-const _: () = assert!(BUF_SIZE * 2 <= MAX_SPI_DMA_TRANSFER);
 
 /// How long to poll the USB FIFOs before waiting for an interrupt.
 ///
@@ -81,16 +81,45 @@ impl Write for SpinUsb<'_> {
     }
 }
 
+/// SPI transfers shorter than this are done by the CPU: setting up DMA and
+/// waiting for its interrupt takes longer than a few bytes do. 64 bytes is the
+/// size of the SPI FIFO.
+const MIN_DMA_TRANSFER: usize = 64 + 1;
+
+fn spi_config(clock_hz: u32) -> master::Config {
+    master::Config::default()
+        .with_frequency(Rate::from_hz(clock_hz))
+        .with_mode(Mode::_0)
+        .with_min_async_transfer_size(MIN_DMA_TRANSFER)
+}
+
 struct EspHal<'a> {
     // No DMA copy buffers: they are only needed for data outside of internal
     // RAM, and transfers here are done in place, in a buffer on the stack or in
     // a static task.
     spi: SpiDma<'a, esp_hal::Async>,
+    /// Active low. Not driven by the SPI peripheral, which would release it
+    /// after every transfer.
+    cs: Output<'a>,
     buffer_en: Output<'a>,
     power_en: Output<'a>,
 }
 
+/// Protocol timeouts, driven by embassy-time.
+struct EmbassyTimer;
+
+impl Timer for EmbassyTimer {
+    async fn delay_ms(&mut self, ms: u32) {
+        embassy_time::Timer::after(Duration::from_millis(ms.into())).await;
+    }
+}
+
 impl ProgrammerHal for EspHal<'_> {
+    fn spi_select(&mut self, select: bool) {
+        self.cs
+            .set_level(if select { Level::Low } else { Level::High });
+    }
+
     async fn spi_transfer_in_place(&mut self, buf: &mut [u8]) -> Result<(), HalError> {
         self.spi
             .transfer_in_place_async(buf)
@@ -101,10 +130,9 @@ impl ProgrammerHal for EspHal<'_> {
     fn set_spi_frequency(&mut self, hz: u32) -> Result<u32, HalError> {
         let clock = SpiClock::for_request(APB_CLOCK_HZ, MAX_SPI_CLOCK_HZ, hz);
 
-        let config = master::Config::default()
-            .with_frequency(Rate::from_hz(clock.hal_request_hz()))
-            .with_mode(Mode::_0);
-        self.spi.apply_config(&config).map_err(|_| HalError)?;
+        self.spi
+            .apply_config(&spi_config(clock.hal_request_hz()))
+            .map_err(|_| HalError)?;
 
         Ok(clock.actual_hz())
     }
@@ -119,11 +147,7 @@ impl ProgrammerHal for EspHal<'_> {
             self.power_en.set_high();
         }
         // Let the target power rail settle.
-        self.delay_ms(500).await;
-    }
-
-    async fn delay_ms(&mut self, ms: u32) {
-        Timer::after(Duration::from_millis(ms.into())).await;
+        EmbassyTimer.delay_ms(500).await;
     }
 }
 
@@ -138,6 +162,17 @@ fn custom_halt() -> ! {
     software_reset()
 }
 
+/// Poll `fut` with its code in RAM instead of flash.
+///
+/// `#[ram]` on an `async fn` only affects the function that creates the future.
+/// This works because the compiler inlines `poll` here, its only caller. The
+/// command loop alone takes up most of the 16 KB instruction cache, and long
+/// reads are about 6% faster without the cache misses.
+#[ram]
+fn poll_in_ram<F: Future>(fut: Pin<&mut F>, cx: &mut Context<'_>) -> Poll<F::Output> {
+    fut.poll(cx)
+}
+
 #[esp_rtos::main]
 async fn main(_spawner: Spawner) -> ! {
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
@@ -148,19 +183,13 @@ async fn main(_spawner: Spawner) -> ! {
     let timg0 = TimerGroup::new(peripherals.TIMG0);
     esp_rtos::start(timg0.timer0);
 
-    let spi = master::Spi::new(
-        peripherals.SPI2,
-        master::Config::default()
-            .with_frequency(Rate::from_hz(DEFAULT_SPI_CLOCK_HZ))
-            .with_mode(Mode::_0),
-    )
-    .unwrap()
-    .with_sck(peripherals.GPIO7)
-    .with_miso(peripherals.GPIO6)
-    .with_mosi(peripherals.GPIO5)
-    .with_cs(peripherals.GPIO10)
-    .with_dma(peripherals.DMA_CH0)
-    .into_async();
+    let spi = master::Spi::new(peripherals.SPI2, spi_config(DEFAULT_SPI_CLOCK_HZ))
+        .unwrap()
+        .with_sck(peripherals.GPIO7)
+        .with_miso(peripherals.GPIO6)
+        .with_mosi(peripherals.GPIO5)
+        .with_dma(peripherals.DMA_CH0)
+        .into_async();
 
     let usb_serial = UsbSerialJtag::new(
         peripherals.USB_DEVICE,
@@ -173,21 +202,27 @@ async fn main(_spawner: Spawner) -> ! {
 
     let config = OutputConfig::default();
 
+    // Active low, start deselected.
+    let cs = Output::new(peripherals.GPIO10, Level::High, config);
     // Active low, start disabled.
     let power_en = Output::new(peripherals.GPIO0, Level::High, config);
     let buffer_en = Output::new(peripherals.GPIO1, Level::High, config);
 
     let hal = EspHal {
         spi,
+        cs,
         buffer_en,
         power_en,
     };
-    let mut prog = SerProg::new(SpinUsb(usb_serial), hal);
+    let mut prog = SerProg::new(SpinUsb(usb_serial), hal, EmbassyTimer);
 
     loop {
         // run() only returns on a USB transport error, with the target powered
         // off. The async USB driver of esp-hal 1.3 never reports any.
-        let err = prog.run().await.unwrap_err();
+        let mut session = pin!(prog.run());
+        let err = core::future::poll_fn(|cx| poll_in_ram(session.as_mut(), cx))
+            .await
+            .unwrap_err();
         log::error!("USB I/O error: {:?}; restarting serprog session", err);
     }
 }
