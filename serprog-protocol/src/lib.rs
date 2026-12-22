@@ -4,6 +4,8 @@
 
 #![no_std]
 
+pub mod spi_clock;
+
 use core::convert::Infallible;
 
 use embedded_io_async::{Read, ReadExactError, Write};
@@ -41,8 +43,9 @@ pub trait ProgrammerHal {
     /// Full-duplex SPI transfer, in place.
     async fn spi_transfer_in_place(&mut self, buf: &mut [u8]) -> Result<(), HalError>;
 
-    /// Set the closest achievable SPI clock for `hz`; returns the actual
-    /// frequency in Hz, or an error if `hz` is outside the supported range.
+    /// Set the fastest SPI clock not exceeding `hz`, or the slowest supported
+    /// one if there is none (see [`spi_clock`]); returns the actual frequency
+    /// in Hz.
     fn set_spi_frequency(&mut self, hz: u32) -> Result<u32, HalError>;
 
     /// Enable/disable target power and bus buffers, including any settle
@@ -213,7 +216,7 @@ where
                     // Set SPI clock speed
                     // Arguments: 4 bytes: requested speed in Hz (little endian)
                     // Response: ACK + 4 bytes actual speed set (little
-                    // endian), or NAK if the speed is 0 or unachievable
+                    // endian), or NAK if the speed is 0 or setting it failed
                     let mut arg: [u8; 4] = [0; 4];
                     self.io.read_exact(&mut arg).await?;
                     let requested = u32::from_le_bytes(arg);
@@ -561,7 +564,7 @@ mod tests {
     }
 
     #[test]
-    fn spifreq_unachievable_naks() {
+    fn spifreq_hal_error_naks() {
         let hal = MockHal {
             freq_result: Err(HalError),
             ..MockHal::default()

@@ -18,35 +18,17 @@ use esp_hal::{
     timer::timg::TimerGroup,
     usb::usb_serial_jtag::{self, UsbSerialJtag},
 };
-use serprog_protocol::{BUF_SIZE, HalError, ProgrammerHal, SerProg};
+use serprog_protocol::{BUF_SIZE, HalError, ProgrammerHal, SerProg, spi_clock::SpiClock};
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
 const DEFAULT_SPI_CLOCK_HZ: u32 = 1_000_000;
 /// APB clock feeding the SPI clock divider.
 const APB_CLOCK_HZ: u32 = 80_000_000;
-/// Lowest divider output (APB / (pre_max * n_max)); esp-hal rejects anything
-/// below this as FrequencyOutOfRange.
-const MIN_SPI_CLOCK_HZ: u32 = APB_CLOCK_HZ / (16 * 64);
 /// Conservative cap: SPI2 is routed through the GPIO matrix and external bus
 /// buffers, which aren't reliable at higher clocks. Requests above this are
 /// clamped rather than rejected.
 const MAX_SPI_CLOCK_HZ: u32 = 40_000_000;
-
-/// The SPI clock the hardware will actually produce for `target_hz`.
-///
-/// Mirrors the divider search in esp-hal's `spi::master::Config::divider_pair`
-/// (clock = APB / (pre * n), n in 2..=64, pre in 1..=16, highest frequency not
-/// exceeding the target), since esp-hal doesn't expose the result.
-fn actual_spi_frequency(target_hz: u32) -> u32 {
-    let min_divider = APB_CLOCK_HZ.div_ceil(target_hz).max(2);
-
-    let mut divider = 16 * 64;
-    for pre in min_divider.div_ceil(64)..=16 {
-        divider = divider.min(pre * min_divider.div_ceil(pre).max(2));
-    }
-    APB_CLOCK_HZ / divider
-}
 
 struct EspHal<'a> {
     spi: SpiDma<'a, esp_hal::Async>,
@@ -63,19 +45,14 @@ impl ProgrammerHal for EspHal<'_> {
     }
 
     fn set_spi_frequency(&mut self, hz: u32) -> Result<u32, HalError> {
-        if hz < MIN_SPI_CLOCK_HZ {
-            // The serprog spec wants the closest frequency not exceeding the
-            // request, which doesn't exist below the hardware minimum.
-            return Err(HalError);
-        }
-        let hz = hz.min(MAX_SPI_CLOCK_HZ);
+        let clock = SpiClock::for_request(APB_CLOCK_HZ, MAX_SPI_CLOCK_HZ, hz);
 
         let config = master::Config::default()
-            .with_frequency(Rate::from_hz(hz))
+            .with_frequency(Rate::from_hz(clock.hal_request_hz()))
             .with_mode(Mode::_0);
         self.spi.apply_config(&config).map_err(|_| HalError)?;
 
-        Ok(actual_spi_frequency(hz))
+        Ok(clock.actual_hz())
     }
 
     async fn set_output_drivers(&mut self, enable: bool) {

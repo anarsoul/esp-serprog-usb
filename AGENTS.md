@@ -61,7 +61,7 @@ Built on `esp-hal` + `esp-rtos` (embassy executor) async runtime.
   transport (`embedded_io_async::Read + Write`) and a `ProgrammerHal` trait
   (SPI in-place transfer, set-SPI-frequency returning the *actual* Hz set,
   driver/power enable including settle delay). Protocol-level failures
-  (unknown command, zero or out-of-range frequency, unsupported bus, SPI op
+  (unknown command, zero frequency, unsupported bus, SPI op
   with a zero-length write, an oversize write/read or a failed transfer) are
   reported to the host as NAK — rejected SPI ops drain their payload first to
   keep the stream in sync; `run()` only returns on a transport error (EOF
@@ -77,10 +77,10 @@ Built on `esp-hal` + `esp-rtos` (embassy executor) async runtime.
   36 KiB general heap), timer group + `esp-rtos` scheduler start, SPI2 wiring
   (SCK=GPIO7, MISO=GPIO6, MOSI=GPIO5, CS=GPIO10) with DMA, USB Serial/JTAG
   init, and the active-low `power_en`/`buffer_en` GPIOs (GPIO0/GPIO1).
-  `EspHal::set_spi_frequency` rejects requests below the divider minimum
-  (~78 kHz), caps them at 40 MHz, and mirrors esp-hal's divider math (highest
-  frequency not exceeding the request) to report the actual clock. The SPI
-  driver itself is placed in IRAM via
+  `EspHal::set_spi_frequency` computes the clock with `SpiClock` from
+  `serprog-protocol/src/spi_clock.rs`: the highest frequency not exceeding the
+  request, clamped to 78 125 Hz – 40 MHz, independent of esp-hal's own divider
+  search. The SPI driver itself is placed in IRAM via
   `ESP_HAL_CONFIG_PLACE_SPI_MASTER_DRIVER_IN_RAM` in `.cargo/config.toml`
   (the command loop is generic cross-crate code, so it can't carry esp-hal's
   `#[ram]`; throughput is USB-bound anyway).

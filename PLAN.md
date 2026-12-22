@@ -66,16 +66,16 @@ algorithm of esp-hal. Item 1 synced it with esp-hal 1.3.0 (`divider_pair`: the
 highest frequency not exceeding the target), but the next change of that
 algorithm would make it lie to the host again.
 
-- [ ] Compute the divider ourselves: `div = ceil(APB / hz)`, honour the
+- [x] Compute the divider ourselves: `div = ceil(APB / hz)`, honour the
       `n ∈ 2..=64`, `pre ∈ 1..=16` limits, derive the exact achievable
       frequency `≤ hz`, and pass exactly that to esp-hal. The result then no
       longer depends on esp-hal's algorithm.
-- [ ] Move this math somewhere host-testable (a module in `serprog-protocol`
+- [x] Move this math somewhere host-testable (a module in `serprog-protocol`
       or a small separate crate) and cover it with tests: the 78 125 Hz and
       40 MHz bounds, awkward values (35 MHz, 30 MHz, 1 MHz), and the
       `actual <= requested` invariant.
-- [ ] Check the serprog spec wording for requests below the minimum (NAK or
-      lowest supported frequency) and follow it.
+- [x] Follow the serprog spec for requests below the minimum: use the lowest
+      supported frequency instead of a NAK.
 
 ## 3. Keep diagnostics out of the serprog stream
 
