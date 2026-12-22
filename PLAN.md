@@ -116,12 +116,13 @@ cannot synchronize — its NOP/SYNCNOP bytes get consumed as payload (up to
 
 ## 6. `Q_WRNMAXLEN`
 
-Problem (verify against flashrom sources): flashrom treats the value as the
-maximum *data* length and adds the opcode and address on top (up to 5 bytes).
-It does not bite in practice — writes are split by the 256-byte page.
+flashrom treats the value as the maximum *data* length and adds the opcode and
+address on top (up to 5 bytes), while the serprog spec defines it as the limit
+for the whole write phase. It did not bite in practice — writes are split by the
+256-byte page.
 
-- [ ] Report `BUF_SIZE - 5`, or accept `write_len` up to `BUF_SIZE + 5`;
-      update the `query_serbuf_and_max_lengths` test.
+- [x] Report `BUF_SIZE - 5` and keep accepting writes up to `BUF_SIZE`, which
+      satisfies both.
 
 ## 7. Cleanup and regression guards
 

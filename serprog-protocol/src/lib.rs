@@ -36,6 +36,14 @@ pub const BUS_SPI: u8 = 1 << 3;
 /// Maximum write/read length of a single SPI operation.
 pub const BUF_SIZE: usize = 4096;
 
+/// Maximum write length reported to the host.
+///
+/// The serprog spec defines it as the limit for the whole write phase of an
+/// SPI operation, but flashrom applies it to the data only and adds the opcode
+/// and an address of up to 4 bytes on top. Reporting 5 bytes less than what is
+/// accepted works for both.
+const REPORTED_MAX_WRITE_LEN: usize = BUF_SIZE - 5;
+
 /// How long the host may stay silent in the middle of a command before the
 /// command is dropped.
 ///
@@ -261,8 +269,8 @@ where
                     // Query max write-n length, ACK + 3 bytes length
                     resp = &[
                         S_ACK,
-                        (BUF_SIZE & 0xff) as u8,
-                        ((BUF_SIZE >> 8) & 0xff) as u8,
+                        (REPORTED_MAX_WRITE_LEN & 0xff) as u8,
+                        ((REPORTED_MAX_WRITE_LEN >> 8) & 0xff) as u8,
                         0x00,
                     ];
                 }
@@ -620,10 +628,21 @@ mod tests {
         );
         let lo = (BUF_SIZE & 0xff) as u8;
         let hi = ((BUF_SIZE >> 8) & 0xff) as u8;
-        assert_eq!(
-            out,
-            [S_ACK, lo, hi, S_ACK, lo, hi, 0x00, S_ACK, lo, hi, 0x00]
-        );
+        assert_eq!(out[..3], [S_ACK, lo, hi]);
+        assert_eq!(out[3..7], [S_ACK, 0xFB, 0x0F, 0x00]); // 4091
+        assert_eq!(out[7..], [S_ACK, lo, hi, 0x00]);
+    }
+
+    #[test]
+    fn spiop_accepts_reported_max_write_plus_opcode_and_address() {
+        let len = REPORTED_MAX_WRITE_LEN + 5;
+        let mut input = vec![S_CMD_O_SPIOP];
+        input.extend_from_slice(&(len as u32).to_le_bytes()[..3]);
+        input.extend_from_slice(&[0, 0, 0]);
+        input.extend_from_slice(&vec![0xAB; len]);
+        let (out, hal) = run_session(&input, MockHal::default());
+        assert_eq!(out, [S_ACK]);
+        assert_eq!(hal.spi_tx_log, [vec![0xAB; len]]);
     }
 
     #[test]

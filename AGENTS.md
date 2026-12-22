@@ -56,7 +56,7 @@ toolchain from `rust-toolchain.toml` — keep changes clean against all of them.
 Built on `esp-hal` + `esp-rtos` (embassy executor) async runtime.
 
 - **`serprog-protocol`** owns the protocol: `S_CMD_*`/ACK/NAK constants,
-  `BUF_SIZE` (4096, max SPI op length), and `SerProg<IO, HAL>::run()` — the
+  `BUF_SIZE` (4096, max SPI op length; `Q_WRNMAXLEN` reports 5 less), and `SerProg<IO, HAL>::run()` — the
   command loop (read command byte, act, respond). It is generic over the
   transport (`embedded_io_async::Read + Write`) and a `ProgrammerHal` trait
   (SPI in-place transfer, set-SPI-frequency returning the *actual* Hz set,
