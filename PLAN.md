@@ -126,13 +126,12 @@ for the whole write phase. It did not bite in practice — writes are split by t
 
 ## 7. Cleanup and regression guards
 
-- [ ] `const` assertion: the DMA buffer (`dma_buffers!(BUF_SIZE * 2)`) holds
-      a maximum-size operation in one piece; otherwise `SpiDmaBus` splits the
-      transfer and the hardware CS toggles in the middle.
-- [ ] The 100 KB of heap (`heap_allocator!` ×2) is a template leftover. Check
-      whether `esp-rtos` needs an allocator at all with a single embassy
-      task; keep the minimum.
-- [ ] Tests: transport error (`Error::Io`); `MockIo` with short reads
+- [x] `const` assertion: esp-hal does a maximum-size operation in one piece;
+      otherwise it splits the transfer and the hardware CS toggles in the
+      middle. The DMA copy buffers were unused with esp-hal 1.3 and are gone.
+- [x] Remove the 100 KB of heap: `esp-rtos` needs an allocator only for threads
+      and `esp-radio`.
+- [x] Tests: transport error (`Error::Io`); `MockIo` with short reads and writes
       (1–64 bytes, like the real USB FIFO).
 
 ## 8. Documentation and CI

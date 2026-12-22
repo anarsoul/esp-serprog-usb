@@ -451,6 +451,10 @@ mod tests {
         stalls: Vec<usize>,
         /// The host doesn't read the response: the next write is pending.
         write_stall: bool,
+        /// The most bytes a single read or write transfers.
+        max_chunk: usize,
+        /// Fail with an I/O error instead of EOF at the end of the input.
+        fail_at_end: bool,
         output: Vec<u8>,
     }
 
@@ -461,6 +465,8 @@ mod tests {
                 pos: 0,
                 stalls: Vec::new(),
                 write_stall: false,
+                max_chunk: usize::MAX,
+                fail_at_end: false,
                 output: Vec::new(),
             }
         }
@@ -489,7 +495,10 @@ mod tests {
                 pending_once().await;
             }
             let end = self.stalls.first().copied().unwrap_or(self.input.len());
-            let n = buf.len().min(end - self.pos);
+            if self.fail_at_end && self.pos == self.input.len() {
+                return Err(MockIoError);
+            }
+            let n = buf.len().min(end - self.pos).min(self.max_chunk);
             buf[..n].copy_from_slice(&self.input[self.pos..self.pos + n]);
             self.pos += n;
             Ok(n)
@@ -501,8 +510,9 @@ mod tests {
             if core::mem::take(&mut self.write_stall) {
                 pending_once().await;
             }
-            self.output.extend_from_slice(buf);
-            Ok(buf.len())
+            let n = buf.len().min(self.max_chunk);
+            self.output.extend_from_slice(&buf[..n]);
+            Ok(n)
         }
 
         async fn flush(&mut self) -> Result<(), MockIoError> {
@@ -869,5 +879,46 @@ mod tests {
         let (_, hal) = run_session(&[S_CMD_S_PINSTATE, 1], MockHal::default());
         assert_eq!(hal.driver_calls, [true, false]);
         assert!(hal.delays.is_empty());
+    }
+
+    #[test]
+    fn io_error_ends_the_session() {
+        let mut io = MockIo::new(&[S_CMD_S_PINSTATE, 1, S_CMD_O_SPIOP, 4, 0]);
+        io.fail_at_end = true;
+        let mut prog = SerProg::new(io, MockHal::default());
+        let err = block_on(prog.run()).unwrap_err();
+        assert!(matches!(err, Error::Io(MockIoError)));
+        assert_eq!(prog.io.output, [S_ACK]);
+        assert_eq!(prog.hal.driver_calls, [true, false]);
+    }
+
+    #[test]
+    fn short_reads_and_writes() {
+        // The USB FIFO transfers at most 64 bytes at a time.
+        let payload: Vec<u8> = (0..300u32).map(|i| i as u8).collect();
+        let mut input = vec![S_CMD_S_SPIFREQ, 0x40, 0x42, 0x0F, 0x00];
+        input.extend([S_CMD_O_SPIOP, 0x2C, 0x01, 0, 0xC8, 0, 0]); // write 300, read 200
+        input.extend(&payload);
+        input.push(S_CMD_SYNCNOP);
+
+        for max_chunk in 1..=64 {
+            let mut io = MockIo::new(&input);
+            io.max_chunk = max_chunk;
+            let hal = MockHal {
+                freq_result: Ok(1_000_000),
+                spi_rx: (0..500u32).map(|i| (i / 3) as u8).collect(),
+                ..MockHal::default()
+            };
+            let mut prog = SerProg::new(io, hal);
+            block_on(prog.run()).unwrap_err();
+
+            let mut expected = vec![S_ACK, 0x40, 0x42, 0x0F, 0x00, S_ACK];
+            expected.extend((300..500u32).map(|i| (i / 3) as u8));
+            expected.extend([S_NAK, S_ACK]);
+            assert_eq!(prog.io.output, expected, "chunk {max_chunk}");
+            assert_eq!(prog.hal.freq_requests, [1_000_000]);
+            assert_eq!(prog.hal.spi_tx_log[0][..300], payload);
+            assert!(prog.hal.delays.is_empty());
+        }
     }
 }

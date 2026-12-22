@@ -3,14 +3,11 @@
 
 use embassy_executor::Spawner;
 use embassy_time::{Duration, Timer};
-use esp_alloc as _;
 use esp_backtrace as _;
 use esp_hal::{
     clock::CpuClock,
     delay::Delay,
-    dma_rx_buffer, dma_tx_buffer,
     gpio::{Level, Output, OutputConfig},
-    ram,
     spi::{
         Mode,
         master::{self, SpiDma},
@@ -32,7 +29,16 @@ const APB_CLOCK_HZ: u32 = 80_000_000;
 /// clamped rather than rejected.
 const MAX_SPI_CLOCK_HZ: u32 = 40_000_000;
 
+/// The longest transfer esp-hal does in one piece (`MAX_DMA_SIZE` in its
+/// `spi::master::dma`). It splits longer ones, and CS toggles in between.
+const MAX_SPI_DMA_TRANSFER: usize = 32736;
+// The write and read phases of an SPI operation are a single transfer.
+const _: () = assert!(BUF_SIZE * 2 <= MAX_SPI_DMA_TRANSFER);
+
 struct EspHal<'a> {
+    // No DMA copy buffers: they are only needed for data outside of internal
+    // RAM, and transfers here are done in place, in a buffer on the stack or in
+    // a static task.
     spi: SpiDma<'a, esp_hal::Async>,
     buffer_en: Output<'a>,
     power_en: Output<'a>,
@@ -93,15 +99,8 @@ async fn main(_spawner: Spawner) -> ! {
     // UART0 (TX = GPIO21): USB Serial/JTAG carries the serprog stream.
     esp_log::init_uart!(peripherals);
 
-    // for alloc
-    esp_alloc::heap_allocator!(#[ram(reclaimed)] size: 64 * 1024);
-    esp_alloc::heap_allocator!(size: 36 * 1024);
-
     let timg0 = TimerGroup::new(peripherals.TIMG0);
     esp_rtos::start(timg0.timer0);
-
-    let dma_rx_buf = dma_rx_buffer!(BUF_SIZE * 2).unwrap();
-    let dma_tx_buf = dma_tx_buffer!(BUF_SIZE * 2).unwrap();
 
     let spi = master::Spi::new(
         peripherals.SPI2,
@@ -115,7 +114,6 @@ async fn main(_spawner: Spawner) -> ! {
     .with_mosi(peripherals.GPIO5)
     .with_cs(peripherals.GPIO10)
     .with_dma(peripherals.DMA_CH0)
-    .with_buffers(dma_rx_buf, dma_tx_buf)
     .into_async();
 
     let usb_serial = UsbSerialJtag::new(

@@ -78,12 +78,12 @@ Built on `esp-hal` + `esp-rtos` (embassy executor) async runtime.
   test too). Tests at the bottom of `lib.rs` drive `run()` with scripted mock
   IO/HAL — add cases for any protocol change.
 - **`src/bin/main.rs`** is board bring-up plus `EspHal` (the `ProgrammerHal`
-  impl): clock config, heap allocators (a 64 KiB heap in reclaimed RAM plus a
-  36 KiB general heap), timer group + `esp-rtos` scheduler start, SPI2 wiring
-  (SCK=GPIO7, MISO=GPIO6, MOSI=GPIO5, CS=GPIO10) with DMA, USB Serial/JTAG
+  impl): clock config, timer group + `esp-rtos` scheduler start, SPI2 wiring
+  (SCK=GPIO7, MISO=GPIO6, MOSI=GPIO5, CS=GPIO10) with DMA (in place, without
+  copy buffers), USB Serial/JTAG
   init, and the active-low `power_en`/`buffer_en` GPIOs (GPIO0/GPIO1). A panic
   is logged and then resets the chip (`custom_halt`), which cuts target power
-  through the pull-ups on these pins.
+  through the pull-ups on these pins. There is no heap.
   `EspHal::set_spi_frequency` computes the clock with `SpiClock` from
   `serprog-protocol/src/spi_clock.rs`: the highest frequency not exceeding the
   request, clamped to 78 125 Hz – 40 MHz, independent of esp-hal's own divider
