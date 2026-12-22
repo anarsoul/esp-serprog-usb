@@ -3,11 +3,6 @@
 
 mod net;
 
-use core::{
-    pin::{Pin, pin},
-    task::{Context, Poll},
-};
-
 use embassy_executor::Spawner;
 use embassy_futures::select::{Either, select};
 use embassy_net::tcp::TcpSocket;
@@ -18,7 +13,6 @@ use esp_hal::{
     clock::CpuClock,
     delay::Delay,
     gpio::{Level, Output, OutputConfig},
-    ram,
     spi::{
         Mode,
         master::{self, SpiDma},
@@ -296,17 +290,6 @@ fn custom_halt() -> ! {
     software_reset()
 }
 
-/// Poll `fut` with its code in RAM instead of flash.
-///
-/// `#[ram]` on an `async fn` only affects the function that creates the future.
-/// This works because the compiler inlines `poll` here, its only caller. The
-/// command loop alone takes up most of the 16 KB instruction cache, and long
-/// reads are about 6% faster without the cache misses.
-#[ram]
-fn poll_in_ram<F: Future>(fut: Pin<&mut F>, cx: &mut Context<'_>) -> Poll<F::Output> {
-    fut.poll(cx)
-}
-
 #[esp_rtos::main]
 async fn main(spawner: Spawner) -> ! {
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
@@ -362,11 +345,7 @@ async fn main(spawner: Spawner) -> ! {
         // run() returns with the target powered off: when the TCP connection
         // ends, or when USB is released for TCP. The async USB driver of
         // esp-hal 1.3 never reports errors.
-        let result = {
-            let mut session = pin!(prog.run(params));
-            core::future::poll_fn(|cx| poll_in_ram(session.as_mut(), cx)).await
-        };
-        match result {
+        match prog.run(params).await {
             Err(serprog_protocol::Error::Io(e)) => {
                 log::error!("{active:?} I/O error: {e:?}; the session is over");
             }

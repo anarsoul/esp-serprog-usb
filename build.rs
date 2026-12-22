@@ -1,5 +1,8 @@
 fn main() {
     linker_be_nice();
+    // For rwtext_hook.x, which esp-hal's linker script includes.
+    println!("cargo:rustc-link-search={}/ld", env!("CARGO_MANIFEST_DIR"));
+    println!("cargo:rerun-if-changed=ld/rwtext_hook.x");
     // make sure linkall.x is the last linker script (otherwise might cause problems with flip-link)
     println!("cargo:rustc-link-arg=-Tlinkall.x");
 }

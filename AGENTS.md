@@ -41,7 +41,7 @@ Flashing/running on real hardware is done via `espflash` (configured as the
 cargo runner for the target in `.cargo/config.toml`):
 
 ```sh
-cargo run --release   # builds and flashes+monitors; QIO flash at 80 MHz almost doubles the WiFi throughput
+cargo run --release   # builds and flashes+monitors via `espflash flash --monitor --chip esp32c3`
 ```
 
 Logs and panic backtraces go to UART0 (TX = GPIO21, 115200 baud) through
@@ -118,11 +118,14 @@ Built on `esp-hal` + `esp-rtos` (embassy executor) async runtime.
   `EspHal::set_spi_frequency` computes the clock with `SpiClock` from
   `serprog-protocol/src/spi_clock.rs`: the highest frequency not exceeding the
   request, clamped to 78 125 Hz – 40 MHz, independent of esp-hal's own divider
-  search. The SPI driver itself is placed in IRAM via
-  `ESP_HAL_CONFIG_PLACE_SPI_MASTER_DRIVER_IN_RAM` in `.cargo/config.toml`
-  (`#[ram]` has no effect on the body of an `async fn`, so the command loop gets
-  into RAM by being inlined into `poll_in_ram`; check with `nm` that it still is
-  after changing it).
+  search. The SPI driver itself is placed in RAM via
+  `ESP_HAL_CONFIG_PLACE_SPI_MASTER_DRIVER_IN_RAM` in `.cargo/config.toml`.
+- **`ld/rwtext_hook.x`** lists the rest of the code that runs from RAM: the
+  firmware itself, the executor, and the network stack. The WiFi throughput
+  depends on it. It matches parts of mangled symbol names, and a pattern that
+  matches nothing is not an error, so check the result with
+  `nm -SC --size-sort` after changing it or updating the toolchain or the
+  dependencies: code in RAM is at `0x4038…`–`0x403c…`, in flash at `0x42…`.
 - `build.rs` is boilerplate from the `esp-hal` project template (adds the
-  `linkall.x` linker script and prints friendlier link-error hints); it isn't
+  `linkall.x` linker script and the `ld/` directory, and prints friendlier link-error hints); it isn't
   specific to this project's logic.
