@@ -1,0 +1,12 @@
+{
+  "name": "esp-serprog",
+  "version": "0.1.0",
+  "new_install_prompt_erase": false,
+  "new_install_improv_wait_time": 0,
+  "builds": [
+    {
+      "chipFamily": "ESP32-C3",
+      "parts": [{ "path": "esp-serprog.bin", "offset": 0 }]
+    }
+  ]
+}
