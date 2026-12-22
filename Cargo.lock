@@ -659,9 +659,6 @@ dependencies = [
  "critical-section",
  "embassy-executor",
  "embassy-time",
- "embedded-hal-async",
- "embedded-io 0.7.1",
- "embedded-io-async 0.7.0",
  "esp-alloc",
  "esp-backtrace",
  "esp-bootloader-esp-idf",
@@ -669,6 +666,7 @@ dependencies = [
  "esp-println",
  "esp-rtos",
  "log",
+ "serprog-protocol",
  "static_cell",
 ]
 
@@ -1178,6 +1176,13 @@ dependencies = [
  "ryu",
  "serde",
  "unsafe-libyaml",
+]
+
+[[package]]
+name = "serprog-protocol"
+version = "0.1.0"
+dependencies = [
+ "embedded-io-async 0.7.0",
 ]
 
 [[package]]

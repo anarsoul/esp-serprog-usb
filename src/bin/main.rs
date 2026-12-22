@@ -9,7 +9,7 @@ use esp_hal::{
     clock::CpuClock,
     dma::{DmaRxBuf, DmaTxBuf},
     dma_buffers,
-    gpio::{Level, Output, OutputConfig, Pull},
+    gpio::{Level, Output, OutputConfig},
     interrupt::software::SoftwareInterruptControl,
     ram,
     spi::{
@@ -18,238 +18,93 @@ use esp_hal::{
     },
     time::Rate,
     timer::timg::TimerGroup,
+    usb_serial_jtag::UsbSerialJtag,
 };
 use esp_println::println;
-
-// for UsbSerialJtag
-use embedded_io_async::Read;
-
-use esp_hal::usb_serial_jtag::UsbSerialJtag;
+use serprog_protocol::{BUF_SIZE, HalError, ProgrammerHal, SerProg};
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
-const S_CMD_NOP: u8 = 0x00;
-const S_CMD_Q_IFACE: u8 = 0x01;
-const S_CMD_Q_CMDS: u8 = 0x02;
-const S_CMD_Q_PGMNAME: u8 = 0x03;
-const S_CMD_Q_SERBUF: u8 = 0x04;
-const S_CMD_Q_BUSTYPE: u8 = 0x05;
-const S_CMD_Q_WRNMAXLEN: u8 = 0x08;
-const S_CMD_SYNCNOP: u8 = 0x10;
-const S_CMD_Q_RDNMAXLEN: u8 = 0x11;
-const S_CMD_S_BUSTYPE: u8 = 0x12;
-const S_CMD_O_SPIOP: u8 = 0x13;
-const S_CMD_S_SPIFREQ: u8 = 0x14;
-const S_CMD_S_PINSTATE: u8 = 0x15;
-
-const S_ACK: u8 = 0x06;
-const S_NAK: u8 = 0x15;
-
-const BUF_SIZE: usize = 4096;
 const DEFAULT_SPI_CLOCK_HZ: u32 = 1_000_000;
+/// APB clock feeding the SPI clock divider.
+const APB_CLOCK_HZ: u32 = 80_000_000;
+/// Lowest divider output (APB / (pre_max * n_max)); esp-hal rejects anything
+/// below this as FrequencyOutOfRange.
+const MIN_SPI_CLOCK_HZ: u32 = APB_CLOCK_HZ / (16 * 64);
+/// Conservative cap: SPI2 is routed through the GPIO matrix and external bus
+/// buffers, which aren't reliable at higher clocks. Requests above this are
+/// clamped rather than rejected.
+const MAX_SPI_CLOCK_HZ: u32 = 40_000_000;
 
-struct EspSerProg<'a> {
-    spi: SpiDmaBus<'a, esp_hal::Async>,
-    usb_serial: UsbSerialJtag<'a, esp_hal::Async>,
-    buffer_en: Output<'a>,
-    power_en: Output<'a>,
+/// The SPI clock the hardware will actually produce for `target_hz`.
+///
+/// Mirrors the divider search in esp-hal's `spi::master::Config::recalculate`
+/// (clock = APB / (pre * n), n in 2..=64, pre in 1..=16, nearest match,
+/// higher n preferred on ties), since esp-hal doesn't expose the result.
+fn actual_spi_frequency(target_hz: u32) -> u32 {
+    let target = target_hz as i32;
+    let source = APB_CLOCK_HZ as i32;
 
-    spi_clock_hz: u32,
+    if target > (source / 4) * 3 {
+        // esp-hal uses the APB clock directly in this range.
+        return APB_CLOCK_HZ;
+    }
+
+    let mut best = source;
+    let mut best_err = i32::MAX;
+    for n in 2..=64 {
+        let pre = (((source / n) + target / 2) / target).clamp(1, 16);
+        let freq = source / (pre * n);
+        let err = (freq - target).abs();
+        if err <= best_err {
+            best_err = err;
+            best = freq;
+        }
+    }
+    best as u32
 }
 
-impl<'a> EspSerProg<'a> {
-    pub fn new(
-        spi: SpiDmaBus<'a, esp_hal::Async>,
-        usb_serial: UsbSerialJtag<'a, esp_hal::Async>,
-        buffer_en: Output<'a>,
-        power_en: Output<'a>,
-    ) -> Self {
-        Self {
-            spi,
-            usb_serial,
-            spi_clock_hz: DEFAULT_SPI_CLOCK_HZ,
-            buffer_en,
-            power_en,
-        }
+struct EspHal<'a> {
+    spi: SpiDmaBus<'a, esp_hal::Async>,
+    buffer_en: Output<'a>,
+    power_en: Output<'a>,
+}
+
+impl ProgrammerHal for EspHal<'_> {
+    async fn spi_transfer_in_place(&mut self, buf: &mut [u8]) -> Result<(), HalError> {
+        self.spi
+            .transfer_in_place_async(buf)
+            .await
+            .map_err(|_| HalError)
     }
 
-    pub async fn read_exact(&mut self, buf: &mut [u8]) {
-        let mut bytes_read = 0;
-
-        while bytes_read != buf.len() {
-            let res = self.usb_serial.read(&mut buf[bytes_read..]).await.unwrap();
-            bytes_read += res;
+    fn set_spi_frequency(&mut self, hz: u32) -> Result<u32, HalError> {
+        if hz < MIN_SPI_CLOCK_HZ {
+            // The serprog spec wants the closest frequency not exceeding the
+            // request, which doesn't exist below the hardware minimum.
+            return Err(HalError);
         }
+        let hz = hz.min(MAX_SPI_CLOCK_HZ);
+
+        let config = master::Config::default()
+            .with_frequency(Rate::from_hz(hz))
+            .with_mode(Mode::_0);
+        self.spi.apply_config(&config).map_err(|_| HalError)?;
+
+        Ok(actual_spi_frequency(hz))
     }
 
-    pub fn write_all(&mut self, buf: &[u8]) {
-        self.usb_serial.write(buf).unwrap();
-    }
-
-    #[ram]
-    pub async fn run(&mut self) {
-        // Double the buffer size to accommodate both write and read data.
-        // Declared once outside the loop so it's zeroed a single time rather
-        // than on every command.
-        let mut spi_buf: [u8; BUF_SIZE * 2] = [0; BUF_SIZE * 2];
-
-        loop {
-            let mut cmd: [u8; 1] = [0];
-            self.read_exact(&mut cmd).await;
-            let mut resp: &[u8] = &[S_NAK]; // NAK by default
-
-            // Echo back
-            match cmd[0] {
-                S_CMD_NOP => {
-                    // NOP, Send back ACK
-                    resp = &[S_ACK];
-                }
-                S_CMD_Q_IFACE => {
-                    // Query programmer version. ACK + 16 bit version
-                    resp = &[S_ACK, 0x01, 0x00]; // Version 1
-                }
-                S_CMD_Q_CMDS => {
-                    // Query supported commands. ACK + 32 bytes (16 bits) of supported cmd
-                    // flags
-                    resp = &[
-                        S_ACK, // ACK
-                        0x3f, 0x01, 0x3F, 0x00, // CMDs 0x00-0x05, 0x08, 0x10 - 0x15
-                        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                        0x00, 0x00, 0x00, 0x00,
-                    ];
-                }
-                S_CMD_Q_PGMNAME => {
-                    // Query programmer name. ACK + 16 bytes, NULL-padded string
-                    resp = &[
-                        S_ACK, // ACK
-                        b'e', b's', b'p', b'-', b's', b'e', b'r', b'p', b'r', b'o', b'g', 0x0, 0x0,
-                        0x0, 0x0, 0x0,
-                    ];
-                }
-                S_CMD_Q_SERBUF => {
-                    // Query serial buffer size. ACK + 2 bytes size
-                    resp = &[
-                        S_ACK,
-                        (BUF_SIZE & 0xff) as u8,
-                        ((BUF_SIZE >> 8) & 0xff) as u8,
-                    ];
-                }
-                S_CMD_Q_BUSTYPE => {
-                    // Query supported bus types. ACK + 1 byte, (1 << 3) is SPI
-                    resp = &[S_ACK, 1 << 3]; // Only SPI
-                }
-                S_CMD_Q_WRNMAXLEN => {
-                    // Query max write-n lenght, ACK + 3 bytes length
-                    resp = &[
-                        S_ACK,
-                        (BUF_SIZE & 0xff) as u8,
-                        ((BUF_SIZE >> 8) & 0xff) as u8,
-                        0x00,
-                    ];
-                }
-                S_CMD_SYNCNOP => {
-                    // Sync NOP. NAK + ACK
-                    resp = &[S_NAK, S_ACK];
-                }
-                S_CMD_Q_RDNMAXLEN => {
-                    // Query max read-n length
-                    resp = &[
-                        S_ACK,
-                        (BUF_SIZE & 0xff) as u8,
-                        ((BUF_SIZE >> 8) & 0xff) as u8,
-                        0x00,
-                    ];
-                }
-                S_CMD_S_BUSTYPE => {
-                    // Set bus type
-                    // Argument: 8 bit
-                    // Response: ACK
-                    let mut arg: [u8; 1] = [0];
-                    self.read_exact(&mut arg).await;
-
-                    resp = &[S_ACK];
-                }
-                S_CMD_O_SPIOP => {
-                    // Perform SPI operation
-                    // Arguments: 3 bytes: write_len, 3 bytes: read_len, write_len bytes of data
-                    // Response: ACK + read_len bytes of data
-                    let mut arg: [u8; 6] = [0; 6];
-                    self.read_exact(&mut arg).await;
-                    let write_len =
-                        arg[0] as usize | ((arg[1] as usize) << 8) | ((arg[2] as usize) << 16);
-                    let read_len =
-                        arg[3] as usize | ((arg[4] as usize) << 8) | ((arg[5] as usize) << 16);
-
-                    if write_len == 0 || write_len > BUF_SIZE || read_len > BUF_SIZE {
-                        println!("argument is too large");
-                        resp = &[S_NAK]; // NAK
-                    } else {
-                        self.read_exact(&mut spi_buf[0..write_len]).await;
-                        // spi_buf is only zeroed once (outside the loop), so
-                        // explicitly clear the read-phase dummy TX bytes to
-                        // avoid leaking data from a previous transfer.
-                        spi_buf[write_len..write_len + read_len].fill(0);
-                        self.spi
-                            .transfer_in_place_async(&mut spi_buf[0..(write_len + read_len)])
-                            .await
-                            .unwrap();
-                        spi_buf[write_len - 1] = S_ACK;
-                        resp = &spi_buf[write_len - 1..write_len + read_len];
-                    }
-                }
-                S_CMD_S_SPIFREQ => {
-                    // Set SPI clock speed
-                    // Arguments: 4 bytes: requested speed in Hz (little endian)
-                    let mut arg: [u8; 4] = [0; 4];
-                    self.read_exact(&mut arg).await;
-
-                    let speed = arg[0] as u32
-                        | ((arg[1] as u32) << 8)
-                        | ((arg[2] as u32) << 16)
-                        | ((arg[3] as u32) << 24);
-
-                    self.spi_clock_hz = speed;
-
-                    let config = master::Config::default()
-                        .with_frequency(Rate::from_hz(speed))
-                        .with_mode(Mode::_0);
-                    self.spi.apply_config(&config).unwrap();
-
-                    spi_buf[0] = S_ACK;
-                    spi_buf[1] = arg[0];
-                    spi_buf[2] = arg[1];
-                    spi_buf[3] = arg[2];
-                    spi_buf[4] = arg[3];
-                    resp = &spi_buf[0..5];
-                }
-                S_CMD_S_PINSTATE => {
-                    // Enable chip drivers
-                    // Argument: 8 bit, 0 - disable, otherwise enable
-                    // Response: ACK
-                    let mut arg: [u8; 1] = [0];
-                    self.read_exact(&mut arg).await;
-                    if arg[0] != 0 {
-                        //println!("enable drivers");
-                        self.power_en.set_low();
-                        self.buffer_en.set_low();
-                        Timer::after(Duration::from_millis(500)).await;
-                    } else {
-                        //println!("disable drivers");
-                        self.buffer_en.set_high();
-                        self.power_en.set_high();
-                        Timer::after(Duration::from_millis(500)).await;
-                    }
-
-                    resp = &[S_ACK];
-                }
-                _ => {
-                    println!("Unhandled command!");
-                }
-            }
-
-            self.write_all(resp);
+    async fn set_output_drivers(&mut self, enable: bool) {
+        // Both signals are active low.
+        if enable {
+            self.power_en.set_low();
+            self.buffer_en.set_low();
+        } else {
+            self.buffer_en.set_high();
+            self.power_en.set_high();
         }
+        // Let the target power rail settle.
+        Timer::after(Duration::from_millis(500)).await;
     }
 }
 
@@ -267,7 +122,7 @@ async fn main(_spawner: Spawner) -> ! {
     let sw_int = SoftwareInterruptControl::new(peripherals.SW_INTERRUPT);
     esp_rtos::start(timg0.timer0, sw_int.software_interrupt0);
 
-    let (dma_rx_buffer, rx_descriptors, dma_tx_buffer, tx_descriptors) = dma_buffers!(8192);
+    let (dma_rx_buffer, rx_descriptors, dma_tx_buffer, tx_descriptors) = dma_buffers!(BUF_SIZE * 2);
     let dma_rx_buf = DmaRxBuf::new(rx_descriptors, dma_rx_buffer).unwrap();
     let dma_tx_buf = DmaTxBuf::new(tx_descriptors, dma_tx_buffer).unwrap();
 
@@ -288,15 +143,22 @@ async fn main(_spawner: Spawner) -> ! {
 
     let usb_serial = UsbSerialJtag::new(peripherals.USB_DEVICE).into_async();
 
-    let config = OutputConfig::default().with_pull(Pull::Up);
+    let config = OutputConfig::default();
 
+    // Active low, start disabled.
     let power_en = Output::new(peripherals.GPIO0, Level::High, config);
     let buffer_en = Output::new(peripherals.GPIO1, Level::High, config);
 
-    let mut prog = EspSerProg::new(spi, usb_serial, buffer_en, power_en);
+    let hal = EspHal {
+        spi,
+        buffer_en,
+        power_en,
+    };
+    let mut prog = SerProg::new(usb_serial, hal);
 
-    // would never return
-    prog.run().await;
-
-    panic!("Should never reach here");
+    loop {
+        // run() only returns on a USB transport error; start a new session.
+        let err = prog.run().await.unwrap_err();
+        println!("USB I/O error: {:?}; restarting serprog session", err);
+    }
 }

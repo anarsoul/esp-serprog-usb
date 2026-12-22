@@ -11,20 +11,23 @@ ESP32-C3 acting as a USB-to-SPI programmer. The `schematics/`, `enclosure/`,
 and KiCad project files describe the companion PCB/enclosure hardware; the
 Rust firmware is what you'll typically be asked to modify.
 
-## Build / lint / run
+## Build / lint / test / run
 
-This is a `no_std` embedded binary target (`riscv32imc-unknown-none-elf`), built
-with the **nightly** toolchain (pinned in `rust-toolchain.toml`, includes
-`rust-src`). Target and `build-std` are already configured in
-`.cargo/config.toml`, so plain `cargo` invocations from the repo root work:
+Cargo workspace with two crates:
+
+- **root crate `esp-serprog-usb`** — the `no_std` firmware binary
+  (`riscv32imc-unknown-none-elf`, nightly toolchain pinned in
+  `rust-toolchain.toml`). The target is preconfigured in `.cargo/config.toml`,
+  so plain `cargo` invocations from the repo root build for the device.
+- **`serprog-protocol/`** — `no_std` library with the transport/hardware-agnostic
+  serprog protocol logic. Its unit tests run on the host.
 
 ```sh
-cargo build --release      # matches CI
+cargo build --release      # firmware, matches CI
 cargo fmt --all -- --check
 cargo clippy --all-features --workspace -- -D warnings
+cargo test -p serprog-protocol --target x86_64-unknown-linux-gnu   # host tests
 ```
-
-There is no test suite (embedded, hardware-dependent binary).
 
 Flashing/running on real hardware is done via `espflash` (configured as the
 cargo runner for the target in `.cargo/config.toml`):
@@ -33,40 +36,40 @@ cargo runner for the target in `.cargo/config.toml`):
 cargo run --release   # builds and flashes+monitors via `espflash flash --monitor --chip esp32c3`
 ```
 
-CI (`.github/workflows/rust_ci.yml`) runs `cargo build --release`, `cargo fmt --check`,
-and `cargo clippy -D warnings` on nightly — keep changes clean against all three.
+CI (`.github/workflows/rust_ci.yml`) runs all four commands above on nightly —
+keep changes clean against all of them.
 
 ## Architecture
 
-Single binary crate: `src/bin/main.rs` (the `src/lib.rs` is just an empty
-`#![no_std]` stub). Built on `esp-hal` + `esp-rtos` (embassy executor) async
-runtime.
+Built on `esp-hal` + `esp-rtos` (embassy executor) async runtime.
 
-- **`EspSerProg`** struct owns the async SPI DMA bus (`SpiDmaBus`), the async
-  USB Serial/JTAG interface (`UsbSerialJtag`), and two GPIO `Output` pins
-  (`buffer_en`, `power_en`) that gate power/bus buffers to the target flash
-  chip.
-- **`run()`** is the main loop: read one command byte from USB, match on the
-  `serprog` protocol command (`S_CMD_*` constants), read any additional
-  argument bytes, act, and write a response back over USB. This function is
-  marked `#[ram]` so it (and the code it inlines) executes from IRAM rather
-  than flash — relevant if adding large new match arms or helper functions
-  called from the hot loop.
-- Supported `serprog` commands are deliberately a subset (see the bitmask
-  returned by `S_CMD_Q_CMDS`): NOP, iface/cmds/pgmname/serbuf/bustype queries,
-  read/write max-length queries, sync-nop, set bustype, SPI op
-  (`S_CMD_O_SPIOP`), set SPI frequency, and set pin state (power/buffer
-  enable). Adding a new serprog command means adding both the `S_CMD_*`
-  handling arm *and* updating the `S_CMD_Q_CMDS` capability bitmask.
-  `S_CMD_O_SPIOP` reuses a single `spi_buf` for both the write and read
-  phases of a full-duplex SPI transfer (`transfer_in_place_async`), with the
-  read/write lengths bounded by `BUF_SIZE` (4096).
-- `main()` (the `#[esp_rtos::main]` entry point) does hardware bring-up:
-  clock config, heap allocators (a small IRAM-reclaimed heap plus a larger
-  general heap), timer group + `esp-rtos` scheduler start, SPI2 peripheral
-  wiring (SCK=GPIO7, MISO=GPIO6, MOSI=GPIO5, CS=GPIO10) with DMA, USB Serial/JTAG
-  init, and the `power_en`/`buffer_en` GPIOs (GPIO0/GPIO1) — then hands off to
-  `EspSerProg::run()`, which never returns.
+- **`serprog-protocol`** owns the protocol: `S_CMD_*`/ACK/NAK constants,
+  `BUF_SIZE` (4096, max SPI op length), and `SerProg<IO, HAL>::run()` — the
+  command loop (read command byte, act, respond). It is generic over the
+  transport (`embedded_io_async::Read + Write`) and a `ProgrammerHal` trait
+  (SPI in-place transfer, set-SPI-frequency returning the *actual* Hz set,
+  driver/power enable including settle delay). Protocol-level failures
+  (out-of-range frequency, unsupported bus, oversize/failed SPI op) are
+  reported to the host as NAK — oversize SPI ops drain their payload first to
+  keep the stream in sync; `run()` only returns on a transport error, and the
+  caller restarts the session. `S_CMD_O_SPIOP` reuses one `spi_buf` for both
+  phases of a full-duplex `transfer_in_place` and overwrites the last TX byte
+  with ACK so ACK + read data go out as one contiguous write. Adding a new
+  serprog command means adding both the `S_CMD_*` arm *and* updating the
+  `S_CMD_Q_CMDS` capability bitmask (its unit test too). Tests at the bottom
+  of `lib.rs` drive `run()` with scripted mock IO/HAL — add cases for any
+  protocol change.
+- **`src/bin/main.rs`** is board bring-up plus `EspHal` (the `ProgrammerHal`
+  impl): clock config, heap allocators (a small IRAM-reclaimed heap plus a
+  larger general heap), timer group + `esp-rtos` scheduler start, SPI2 wiring
+  (SCK=GPIO7, MISO=GPIO6, MOSI=GPIO5, CS=GPIO10) with DMA, USB Serial/JTAG
+  init, and the active-low `power_en`/`buffer_en` GPIOs (GPIO0/GPIO1).
+  `EspHal::set_spi_frequency` rejects requests below the divider minimum
+  (~78 kHz), caps them at 40 MHz, and mirrors esp-hal's divider math to report
+  the actual clock. The SPI driver itself is placed in IRAM via
+  `ESP_HAL_CONFIG_PLACE_SPI_MASTER_DRIVER_IN_RAM` in `.cargo/config.toml`
+  (the command loop is generic cross-crate code, so it can't carry esp-hal's
+  `#[ram]`; throughput is USB-bound anyway).
 - `build.rs` is boilerplate from the `esp-hal` project template (adds the
   `linkall.x` linker script and prints friendlier link-error hints); it isn't
   specific to this project's logic.

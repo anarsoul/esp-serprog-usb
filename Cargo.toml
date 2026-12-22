@@ -1,3 +1,6 @@
+[workspace]
+members = ["serprog-protocol"]
+
 [package]
 edition      = "2024"
 name         = "esp-serprog-usb"
@@ -21,9 +24,8 @@ esp-rtos = { version = "0.2.0", features = [
 esp-bootloader-esp-idf = { version = "0.4.0", features = ["esp32c3", "log-04"] }
 log                    = "0.4.29"
 
-embedded-io = "0.7.1"
-embedded-io-async = "0.7.0"
-embedded-hal-async = "1.0.0"
+serprog-protocol = { path = "serprog-protocol" }
+
 esp-alloc = "0.9.0"
 esp-backtrace = { version = "0.18.1", features = [
   "esp32c3",
