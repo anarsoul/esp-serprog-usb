@@ -5,5 +5,8 @@ name         = "serprog-protocol"
 rust-version = "1.100"
 version      = "0.1.0"
 
+[lints]
+workspace = true
+
 [dependencies]
 embedded-io-async = "0.7.0"

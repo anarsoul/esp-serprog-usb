@@ -91,7 +91,7 @@ Built on `esp-hal` + `esp-rtos` (embassy executor) async runtime.
   is read. An SPI error after the first chunk can't be NAKed anymore, so it
   ends the response early. Adding a new serprog command means adding both the
   `S_CMD_*` arm *and* updating the `S_CMD_Q_CMDS` capability bitmask (its unit
-  test too). Tests at the bottom of `lib.rs` drive `run()` with scripted mock
+  test too). Tests in `src/tests.rs` drive `run()` with scripted mock
   IO/HAL — add cases for any protocol change.
   `run()` takes `SessionParams`: the sizes that suit the transport, and
   `quiet_timeout_ms`, after which it returns `Ok` if the host is silent between

@@ -82,9 +82,9 @@ pub fn start(spawner: Spawner, wifi: WIFI<'static>) -> Option<TcpSocket<'static>
         seed,
     );
 
-    spawner.spawn(connection_task(controller, stack).unwrap());
-    spawner.spawn(stack_task(runner).unwrap());
-    spawner.spawn(address_task(stack).unwrap());
+    spawner.spawn(connection_task(controller, stack).expect("the task is spawned once"));
+    spawner.spawn(stack_task(runner).expect("the task is spawned once"));
+    spawner.spawn(address_task(stack).expect("the task is spawned once"));
 
     static RX: ConstStaticCell<[u8; TCP_RX_BUF]> = ConstStaticCell::new([0; TCP_RX_BUF]);
     static TX: ConstStaticCell<[u8; TCP_TX_BUF]> = ConstStaticCell::new([0; TCP_TX_BUF]);
@@ -115,7 +115,7 @@ fn controller(
     )
 }
 
-/// Start DHCP and wake the stack: set_config_v4() doesn't, while any operation
+/// Start DHCP and wake the stack: `set_config_v4()` doesn't, while any operation
 /// on a socket does.
 fn start_dhcp(stack: Stack<'_>) {
     let mut dhcp = DhcpConfig::default();
@@ -148,7 +148,7 @@ async fn connection_task(mut controller: WifiController<'static>, stack: Stack<'
 
 #[embassy_executor::task]
 async fn stack_task(mut runner: Runner<'static, Interface>) {
-    runner.run().await
+    runner.run().await;
 }
 
 /// Logs the address to connect to.
@@ -187,5 +187,6 @@ pub async fn close(socket: &mut TcpSocket<'_>) {
     // Whether the client gets the rest of the data is up to the client.
     let _ = with_timeout(Duration::from_secs(1), socket.flush()).await;
     socket.abort();
+    // The same goes for the reset.
     let _ = with_timeout(Duration::from_secs(1), socket.flush()).await;
 }
