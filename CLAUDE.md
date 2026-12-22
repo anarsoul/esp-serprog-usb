@@ -11,6 +11,12 @@ ESP32-C3 acting as a USB-to-SPI programmer. The `schematics/`, `enclosure/`,
 and KiCad project files describe the companion PCB/enclosure hardware; the
 Rust firmware is what you'll typically be asked to modify.
 
+## Language
+
+All documentation, code comments, commit messages and other text in this
+repository are written in English only, regardless of the language used in
+the conversation.
+
 ## Build / lint / test / run
 
 Cargo workspace with two crates:
