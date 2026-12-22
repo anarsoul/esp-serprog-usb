@@ -1,14 +1,18 @@
 #![no_std]
 #![no_main]
 
+mod net;
+
 use core::{
     pin::{Pin, pin},
     task::{Context, Poll},
 };
 
 use embassy_executor::Spawner;
+use embassy_futures::select::{Either, select};
+use embassy_net::tcp::TcpSocket;
 use embassy_time::Duration;
-use embedded_io_async::{ErrorType, Read, Write};
+use embedded_io_async::{ErrorKind, ErrorType, Read, Write};
 use esp_backtrace as _;
 use esp_hal::{
     clock::CpuClock,
@@ -24,7 +28,9 @@ use esp_hal::{
     timer::timg::TimerGroup,
     usb::usb_serial_jtag::{self, UsbSerialJtag},
 };
-use serprog_protocol::{HalError, ProgrammerHal, SerProg, Timer, spi_clock::SpiClock};
+use serprog_protocol::{
+    HalError, ProgrammerHal, SerProg, SessionParams, Timer, spi_clock::SpiClock,
+};
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
@@ -78,6 +84,134 @@ impl Write for SpinUsb<'_> {
     async fn flush(&mut self) -> Result<(), Self::Error> {
         spin_until(|| self.0.try_flush());
         Write::flush(&mut self.0).await
+    }
+}
+
+/// With WiFi on, how long the host on USB has to be silent, with the target
+/// powered off, before a TCP client may use the programmer. Longer than the
+/// pauses in flashrom's synchronization.
+const USB_RELEASE_MS: u32 = 2_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Active {
+    Usb,
+    Tcp,
+}
+
+#[derive(Debug)]
+enum TransportError {
+    Usb(usb_serial_jtag::IoError),
+    Tcp(embassy_net::tcp::Error),
+}
+
+impl core::fmt::Display for TransportError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl core::error::Error for TransportError {}
+
+impl embedded_io_async::Error for TransportError {
+    fn kind(&self) -> ErrorKind {
+        match self {
+            Self::Usb(e) => e.kind(),
+            Self::Tcp(e) => e.kind(),
+        }
+    }
+}
+
+/// USB and, with WiFi configured, TCP. One of them at a time has the
+/// programmer.
+struct Transport<'d> {
+    usb: SpinUsb<'d>,
+    tcp: Option<TcpSocket<'d>>,
+    active: Active,
+    /// The byte that made USB the active transport.
+    usb_first: Option<u8>,
+}
+
+impl Transport<'_> {
+    /// Wait for a host and make its transport the active one.
+    async fn wait_for_host(&mut self) -> Active {
+        let mut byte = [0];
+        self.active = match &mut self.tcp {
+            // The session waits for the first byte itself.
+            None => Active::Usb,
+            Some(tcp) => {
+                // Both are cancel safe. No spinning here, it would only take
+                // time from the network.
+                match select(Read::read(&mut self.usb.0, &mut byte), net::accept(tcp)).await {
+                    Either::First(result) => {
+                        if matches!(result, Ok(1)) {
+                            self.usb_first = Some(byte[0]);
+                        }
+                        Active::Usb
+                    }
+                    Either::Second(()) => Active::Tcp,
+                }
+            }
+        };
+        self.active
+    }
+
+    /// The session parameters for the active transport.
+    fn session_params(&self) -> SessionParams {
+        match self.active {
+            Active::Usb => SessionParams {
+                quiet_timeout_ms: self.tcp.is_some().then_some(USB_RELEASE_MS),
+                ..SessionParams::USB
+            },
+            Active::Tcp => SessionParams::tcp(net::MSS),
+        }
+    }
+
+    /// Close the connection of a finished TCP session.
+    async fn close(&mut self) {
+        if self.active == Active::Tcp
+            && let Some(tcp) = &mut self.tcp
+        {
+            net::close(tcp).await;
+        }
+    }
+}
+
+impl ErrorType for Transport<'_> {
+    type Error = TransportError;
+}
+
+impl Read for Transport<'_> {
+    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
+        match (self.active, &mut self.tcp) {
+            (Active::Tcp, Some(tcp)) => tcp.read(buf).await.map_err(TransportError::Tcp),
+            _ => {
+                if let Some(first) = buf.first_mut()
+                    && let Some(byte) = self.usb_first.take()
+                {
+                    *first = byte;
+                    return Ok(1);
+                }
+                self.usb.read(buf).await.map_err(TransportError::Usb)
+            }
+        }
+    }
+}
+
+impl Write for Transport<'_> {
+    async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+        match (self.active, &mut self.tcp) {
+            (Active::Tcp, Some(tcp)) => tcp.write(buf).await.map_err(TransportError::Tcp),
+            _ => self.usb.write(buf).await.map_err(TransportError::Usb),
+        }
+    }
+
+    async fn flush(&mut self) -> Result<(), Self::Error> {
+        match self.active {
+            // The network stack sends on its own. Flushing would wait for the
+            // host to acknowledge the data, which it may delay.
+            Active::Tcp => Ok(()),
+            Active::Usb => self.usb.flush().await.map_err(TransportError::Usb),
+        }
     }
 }
 
@@ -174,7 +308,7 @@ fn poll_in_ram<F: Future>(fut: Pin<&mut F>, cx: &mut Context<'_>) -> Poll<F::Out
 }
 
 #[esp_rtos::main]
-async fn main(_spawner: Spawner) -> ! {
+async fn main(spawner: Spawner) -> ! {
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
     // UART0 (TX = GPIO21): USB Serial/JTAG carries the serprog stream.
@@ -214,15 +348,30 @@ async fn main(_spawner: Spawner) -> ! {
         buffer_en,
         power_en,
     };
-    let mut prog = SerProg::new(SpinUsb(usb_serial), hal, EmbassyTimer);
+    let transport = Transport {
+        usb: SpinUsb(usb_serial),
+        tcp: net::start(spawner, peripherals.WIFI),
+        active: Active::Usb,
+        usb_first: None,
+    };
+    let mut prog = SerProg::new(transport, hal, EmbassyTimer);
 
     loop {
-        // run() only returns on a USB transport error, with the target powered
-        // off. The async USB driver of esp-hal 1.3 never reports any.
-        let mut session = pin!(prog.run());
-        let err = core::future::poll_fn(|cx| poll_in_ram(session.as_mut(), cx))
-            .await
-            .unwrap_err();
-        log::error!("USB I/O error: {:?}; restarting serprog session", err);
+        let active = prog.io_mut().wait_for_host().await;
+        let params = prog.io_mut().session_params();
+        // run() returns with the target powered off: when the TCP connection
+        // ends, or when USB is released for TCP. The async USB driver of
+        // esp-hal 1.3 never reports errors.
+        let result = {
+            let mut session = pin!(prog.run(params));
+            core::future::poll_fn(|cx| poll_in_ram(session.as_mut(), cx)).await
+        };
+        match result {
+            Err(serprog_protocol::Error::Io(e)) => {
+                log::error!("{active:?} I/O error: {e:?}; the session is over");
+            }
+            _ => log::debug!("{active:?} session is over"),
+        }
+        prog.io_mut().close().await;
     }
 }

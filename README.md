@@ -58,6 +58,24 @@ flashrom -p $P -w image.bin     # erase, write and verify
 
 Only SPI is supported, in mode 0 with a single data line.
 
+### WiFi
+
+The firmware can also serve flashrom over TCP. This is off in the released
+images: the network is set when building the firmware.
+
+```sh
+SERPROG_WIFI_SSID=network SERPROG_WIFI_PASSWORD=password cargo run --release
+
+flashrom -p serprog:ip=192.168.1.50:5000,spispeed=20M
+```
+
+- The programmer gets its address by DHCP, under the name `esp-serprog`, and
+  writes it to the log on the UART.
+- **Anyone on the network can use the programmer**: serprog has no
+  authentication or encryption. The firmware image contains the WiFi password.
+- USB keeps working. Only one host at a time is served; another one waits until
+  the first is done.
+
 ### Windows
 
 Install [MSYS2](https://www.msys2.org/), and in its UCRT64 shell run
@@ -101,6 +119,9 @@ cargo test -p serprog-protocol --target x86_64-unknown-linux-gnu
 
 Firmware logs go to the UART and not to USB, which carries only the protocol.
 [`AGENTS.md`](AGENTS.md) describes the code.
+
+`scripts/bench.py` measures the latency and the read throughput, over USB
+(`/dev/ttyACM0`) or TCP (`192.168.1.50:5000`). It needs no target.
 
 A release is made by pushing a `v*` tag that matches the version in
 `Cargo.toml`: CI attaches the firmware to a GitHub release and updates the web

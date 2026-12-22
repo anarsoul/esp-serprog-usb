@@ -6,7 +6,6 @@
 
 pub mod spi_clock;
 
-use core::convert::Infallible;
 use core::future::{Future, pending, poll_fn};
 use core::ops::Range;
 use core::pin::pin;
@@ -45,15 +44,40 @@ pub const BUF_SIZE: usize = 4096;
 /// accepted works for both.
 const REPORTED_MAX_WRITE_LEN: usize = BUF_SIZE - 5;
 
-/// Longer reads are split into pieces of this size, and each piece is sent to
-/// the host while the next one is read from the target.
-///
-/// A multiple of the USB packet size (64 bytes), so that the pieces consist of
-/// full packets.
-const READ_CHUNK: usize = 512;
+/// How a session uses its transport, see [`SerProg::run`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionParams {
+    /// Longer reads are split into pieces of this size, and each piece is sent
+    /// to the host while the next one is read from the target. Should make up
+    /// full packets of the transport. Must not be 0.
+    pub read_chunk: usize,
+    /// How much of a piece to hand to the transport before starting the next
+    /// SPI transfer. Starting one takes the CPU a while, and this keeps the
+    /// transport busy in the meantime.
+    pub send_ahead: usize,
+    /// End the session after the host has been silent for this long between
+    /// commands, with the target powered off. `None` to wait forever.
+    pub quiet_timeout_ms: Option<u32>,
+}
 
-/// Size of a full-speed USB packet.
-const USB_PACKET: usize = 64;
+impl SessionParams {
+    /// Full-speed USB, with packets of 64 bytes.
+    pub const USB: Self = Self {
+        read_chunk: 512,
+        send_ahead: 64,
+        quiet_timeout_ms: None,
+    };
+
+    /// TCP with segments of up to `mss` bytes. Nothing is sent ahead: it would
+    /// go out as a segment of its own.
+    pub const fn tcp(mss: usize) -> Self {
+        Self {
+            read_chunk: mss,
+            send_ahead: 0,
+            quiet_timeout_ms: None,
+        }
+    }
+}
 
 /// How long the host may stay silent in the middle of a command before the
 /// command is dropped.
@@ -200,6 +224,7 @@ pub struct SerProg<IO, HAL, T> {
     io: IO,
     hal: HAL,
     timer: T,
+    params: SessionParams,
     drivers_enabled: bool,
     /// The target was powered off because of [`IDLE_TIMEOUT_MS`], and the host
     /// hasn't set the driver state since.
@@ -217,9 +242,15 @@ where
             io,
             hal,
             timer,
+            params: SessionParams::USB,
             drivers_enabled: false,
             idle_power_off: false,
         }
+    }
+
+    /// The transport, for use between sessions.
+    pub fn io_mut(&mut self) -> &mut IO {
+        &mut self.io
     }
 
     /// Fill `buf` with the arguments or payload of the current command.
@@ -280,18 +311,21 @@ where
         write_len: usize,
     ) -> Result<SpiOp, Error<IO::Error>> {
         let timeout_ms = self.idle_timeout();
+        let SessionParams {
+            read_chunk,
+            send_ahead,
+            ..
+        } = self.params;
 
-        // Together with the ACK, the first piece makes up READ_CHUNK bytes.
-        let mut next_len = buf.len().min(write_len + READ_CHUNK - 1);
+        // Together with the ACK, the first piece makes up read_chunk bytes.
+        let mut next_len = buf.len().min(write_len + read_chunk - 1);
         let mut unsent = 0..0;
 
         // The first pass has nothing to send yet.
         while next_len > 0 {
             let (received, rest) = buf.split_at_mut(unsent.end);
             let unsent_data = &received[unsent.start..];
-            // Starting a transfer takes the CPU a while. Give the transport a
-            // packet to be busy with in the meantime.
-            let (packet, unsent_data) = unsent_data.split_at(unsent_data.len().min(USB_PACKET));
+            let (packet, unsent_data) = unsent_data.split_at(unsent_data.len().min(send_ahead));
             if !send(&mut self.io, &mut self.timer, packet, timeout_ms).await? {
                 return Ok(SpiOp::HostTimeout);
             }
@@ -321,7 +355,7 @@ where
                 buf[write_len - 1] = S_ACK;
                 unsent.start = write_len - 1;
             }
-            next_len = (buf.len() - unsent.end).min(READ_CHUNK);
+            next_len = (buf.len() - unsent.end).min(read_chunk);
         }
         Ok(SpiOp::Done(unsent))
     }
@@ -347,28 +381,39 @@ where
         Ok(true)
     }
 
-    /// Serve serprog commands until the transport fails.
+    /// Serve serprog commands until the transport fails, or until the host has
+    /// been silent for [`SessionParams::quiet_timeout_ms`] (`Ok`).
     ///
     /// A command whose arguments stop arriving is dropped without a response.
     /// The target is powered off when the transport fails, or when the host
     /// goes silent for [`IDLE_TIMEOUT_MS`].
-    pub async fn run(&mut self) -> Result<Infallible, Error<IO::Error>> {
+    ///
+    /// After `Ok`, a host that was silent for too long and lost the power of the
+    /// target still gets its SPI operations rejected in the next session.
+    pub async fn run(&mut self, params: SessionParams) -> Result<(), Error<IO::Error>> {
+        self.params = params;
         let result = self.serve().await;
         if self.drivers_enabled {
             self.set_output_drivers(false).await;
         }
-        self.idle_power_off = false;
+        if result.is_err() {
+            self.idle_power_off = false;
+        }
         result
     }
 
-    async fn serve(&mut self) -> Result<Infallible, Error<IO::Error>> {
+    async fn serve(&mut self) -> Result<(), Error<IO::Error>> {
         // A single buffer holds both phases of an SPI operation (write_len TX
         // bytes followed by read_len dummy/RX bytes), hence twice BUF_SIZE.
         let mut spi_buf: [u8; BUF_SIZE * 2] = [0; BUF_SIZE * 2];
 
         'session: loop {
             let mut cmd: [u8; 1] = [0];
-            if !self.read_full(&mut cmd, self.idle_timeout()).await? {
+            let timeout_ms = self.idle_timeout().or(self.params.quiet_timeout_ms);
+            if !self.read_full(&mut cmd, timeout_ms).await? {
+                if !self.drivers_enabled {
+                    return Ok(());
+                }
                 self.power_off_idle().await;
                 continue;
             }
@@ -560,6 +605,8 @@ mod tests {
     use std::vec::Vec;
 
     use super::*;
+
+    const READ_CHUNK: usize = SessionParams::USB.read_chunk;
 
     /// The mocks below return `Poll::Pending` once per stall, so polling a few
     /// times with a no-op waker is enough to drive a session to completion.
@@ -765,7 +812,7 @@ mod tests {
         let mut io = MockIo::new(input);
         io.stalls = stalls.to_vec();
         let mut prog = SerProg::new(io, hal, MockTimer::default());
-        let err = block_on(prog.run()).unwrap_err();
+        let err = block_on(prog.run(SessionParams::USB)).unwrap_err();
         assert!(matches!(err, Error::UnexpectedEof));
         assert!(!prog.hal.selected);
         prog.hal.delays = prog.timer.delays;
@@ -984,7 +1031,7 @@ mod tests {
                 ..MockHal::default()
             };
             let mut prog = SerProg::new(io, hal, MockTimer::default());
-            block_on(prog.run()).unwrap_err();
+            block_on(prog.run(SessionParams::USB)).unwrap_err();
             assert_eq!(prog.io.output, expected);
             let mut tx = vec![0x03, 0x12, 0x34, 0x56];
             tx.resize(4 + BUF_SIZE, 0);
@@ -1021,7 +1068,7 @@ mod tests {
         // In the middle of the response, after the ACK for S_PINSTATE.
         io.write_stall = Some(1 + READ_CHUNK);
         let mut prog = SerProg::new(io, MockHal::default(), MockTimer::default());
-        block_on(prog.run()).unwrap_err();
+        block_on(prog.run(SessionParams::USB)).unwrap_err();
         assert_eq!(prog.io.output.len(), 1 + READ_CHUNK + 2);
         assert!(prog.io.output.ends_with(&[S_NAK, S_ACK]));
         assert_eq!(prog.timer.delays, [IDLE_TIMEOUT_MS]);
@@ -1145,7 +1192,7 @@ mod tests {
         let mut io = MockIo::new(&[S_CMD_S_PINSTATE, 1, S_CMD_SYNCNOP]);
         io.write_stall = Some(0);
         let mut prog = SerProg::new(io, MockHal::default(), MockTimer::default());
-        block_on(prog.run()).unwrap_err();
+        block_on(prog.run(SessionParams::USB)).unwrap_err();
         // The unread ACK is dropped, the next command is answered.
         assert_eq!(prog.io.output, [S_NAK, S_ACK]);
         assert_eq!(prog.timer.delays, [IDLE_TIMEOUT_MS]);
@@ -1164,7 +1211,7 @@ mod tests {
         let mut io = MockIo::new(&[S_CMD_S_PINSTATE, 1, S_CMD_O_SPIOP, 4, 0]);
         io.fail_at_end = true;
         let mut prog = SerProg::new(io, MockHal::default(), MockTimer::default());
-        let err = block_on(prog.run()).unwrap_err();
+        let err = block_on(prog.run(SessionParams::USB)).unwrap_err();
         assert!(matches!(err, Error::Io(MockIoError)));
         assert_eq!(prog.io.output, [S_ACK]);
         assert_eq!(prog.hal.driver_calls, [true, false]);
@@ -1188,7 +1235,7 @@ mod tests {
                 ..MockHal::default()
             };
             let mut prog = SerProg::new(io, hal, MockTimer::default());
-            block_on(prog.run()).unwrap_err();
+            block_on(prog.run(SessionParams::USB)).unwrap_err();
 
             let mut expected = vec![S_ACK, 0x40, 0x42, 0x0F, 0x00, S_ACK];
             expected.extend((300..500u32).map(|i| (i / 3) as u8));
@@ -1198,5 +1245,41 @@ mod tests {
             assert_eq!(prog.hal.spi_tx_log[0][..300], payload);
             assert!(prog.timer.delays.is_empty());
         }
+    }
+
+    #[test]
+    fn quiet_host_ends_the_session() {
+        let params = SessionParams {
+            quiet_timeout_ms: Some(2_000),
+            ..SessionParams::USB
+        };
+        let mut input = vec![S_CMD_S_PINSTATE, 1];
+        input.extend(RDID);
+        let mut io = MockIo::new(&input);
+        io.stalls = vec![2, 2];
+        let mut prog = SerProg::new(io, MockHal::default(), MockTimer::default());
+        block_on(prog.run(params)).unwrap();
+        // The target is powered off first, after the longer timeout.
+        assert_eq!(prog.timer.delays, [IDLE_TIMEOUT_MS, 2_000]);
+        assert_eq!(prog.hal.driver_calls, [true, false]);
+
+        // The host must still learn that in the next session.
+        block_on(prog.run(params)).unwrap_err();
+        assert_eq!(prog.io.output, [S_ACK, S_NAK]);
+        assert!(prog.hal.spi_tx_log.is_empty());
+    }
+
+    #[test]
+    fn tcp_reads_are_split_into_segments() {
+        let (input, spi_rx) = long_read(BUF_SIZE);
+        let hal = MockHal {
+            spi_rx: spi_rx.clone(),
+            ..MockHal::default()
+        };
+        let mut prog = SerProg::new(MockIo::new(&input), hal, MockTimer::default());
+        block_on(prog.run(SessionParams::tcp(1452))).unwrap_err();
+        assert_eq!(prog.hal.spi_transfers, [1455, 1452, 1193]);
+        assert_eq!(prog.io.output[0], S_ACK);
+        assert_eq!(prog.io.output[1..], spi_rx[4..]);
     }
 }

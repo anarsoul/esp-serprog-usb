@@ -1,10 +1,14 @@
 [target.riscv32imc-unknown-none-elf]
-runner = "espflash flash --monitor --chip esp32c3"
+# QIO at 80 MHz instead of the default DIO at 40 MHz: the network stack runs from
+# flash, and cache misses limit the WiFi throughput.
+runner = "espflash flash --monitor --chip esp32c3 --flash-mode qio --flash-freq 80mhz"
 
 [env]
 ESP_HAL_CONFIG_PLACE_SPI_MASTER_DRIVER_IN_RAM = "true"
 # esp-log filter; panics are logged at the error level.
 ESP_LOG = "info"
+# Only a station is needed: saves about 30 KB of flash.
+ESP_RADIO_CONFIG_WIFI_SOFTAP_SUPPORT = "false"
 
 [build]
 rustflags = [

@@ -7,7 +7,7 @@ repository. `CLAUDE.md` is a symlink to it.
 
 Firmware for an ESP32-C3 that implements the `serprog` protocol (as used by
 [flashrom](https://flashrom.org/)) over USB Serial/JTAG, bridging it to a
-hardware SPI bus. It lets a host machine flash/read SPI NOR chips through the
+hardware SPI bus, and optionally over TCP on WiFi. It lets a host machine flash/read SPI NOR chips through the
 ESP32-C3 acting as a USB-to-SPI programmer. `schematics/` (KiCad project in
 `schematics/kicad/`) and `enclosure/` describe the companion PCB/enclosure
 hardware; the Rust firmware is what you'll typically be asked to modify.
@@ -41,7 +41,7 @@ Flashing/running on real hardware is done via `espflash` (configured as the
 cargo runner for the target in `.cargo/config.toml`):
 
 ```sh
-cargo run --release   # builds and flashes+monitors via `espflash flash --monitor --chip esp32c3`
+cargo run --release   # builds and flashes+monitors; QIO flash at 80 MHz almost doubles the WiFi throughput
 ```
 
 Logs and panic backtraces go to UART0 (TX = GPIO21, 115200 baud) through
@@ -86,14 +86,27 @@ Built on `esp-hal` + `esp-rtos` (embassy executor) async runtime.
   next `S_CMD_S_PINSTATE`; a transport error powers it off too. `S_CMD_O_SPIOP`
   reuses one `spi_buf` for both phases of a full-duplex `transfer_in_place` and
   overwrites the last TX byte with ACK so ACK + read data go out as
-  contiguous writes. Reads longer than `READ_CHUNK` are split into several
+  contiguous writes. Reads longer than `read_chunk` are split into several
   transfers under one chip select: a chunk goes to the host while the next one
   is read. An SPI error after the first chunk can't be NAKed anymore, so it
   ends the response early. Adding a new serprog command means adding both the
   `S_CMD_*` arm *and* updating the `S_CMD_Q_CMDS` capability bitmask (its unit
   test too). Tests at the bottom of `lib.rs` drive `run()` with scripted mock
   IO/HAL — add cases for any protocol change.
-- **`src/bin/main.rs`** is board bring-up plus `EspHal` (the `ProgrammerHal`
+  `run()` takes `SessionParams`: the sizes that suit the transport, and
+  `quiet_timeout_ms`, after which it returns `Ok` if the host is silent between
+  commands and the target is off.
+- **`src/bin/esp-serprog/net.rs`** is WiFi (`esp-radio`, station only) and the
+  TCP socket (`embassy-net`, port 5000). The network comes from
+  `SERPROG_WIFI_SSID`/`SERPROG_WIFI_PASSWORD` at build time; without an SSID
+  the radio stays off and there is no heap. DHCP starts 500 ms after the
+  station connects, because the first frames are lost otherwise, and the
+  transmit power is limited for the antenna of the SuperMini.
+- **`Transport`** in `main.rs` gives the programmer to one host at a time: the
+  first one to send a byte on USB or to connect over TCP. USB is released after
+  2 s of silence with the target off, TCP when the connection ends. Its
+  `flush()` does nothing for TCP: embassy-net would wait for the host's ACK.
+- **`src/bin/esp-serprog/main.rs`** is board bring-up plus `EspHal` (the `ProgrammerHal`
   impl): clock config, timer group + `esp-rtos` scheduler start, SPI2 wiring
   (SCK=GPIO7, MISO=GPIO6, MOSI=GPIO5) with DMA (in place, without copy
   buffers; the CPU does transfers of up to 64 bytes), CS=GPIO10 as a plain
@@ -101,7 +114,7 @@ Built on `esp-hal` + `esp-rtos` (embassy executor) async runtime.
   single-packet FIFOs briefly before waiting for an interrupt; this is what the
   throughput depends on), and the active-low `power_en`/`buffer_en` GPIOs
   (GPIO0/GPIO1). A panic is logged and then resets the chip (`custom_halt`), which cuts target power
-  through the pull-ups on these pins. There is no heap.
+  through the pull-ups on these pins.
   `EspHal::set_spi_frequency` computes the clock with `SpiClock` from
   `serprog-protocol/src/spi_clock.rs`: the highest frequency not exceeding the
   request, clamped to 78 125 Hz – 40 MHz, independent of esp-hal's own divider
