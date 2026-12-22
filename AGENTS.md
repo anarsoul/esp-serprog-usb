@@ -1,0 +1,83 @@
+# AGENTS.md
+
+This file provides guidance to AI coding agents when working with code in this
+repository. `CLAUDE.md` is a symlink to it.
+
+## What this is
+
+Firmware for an ESP32-C3 that implements the `serprog` protocol (as used by
+[flashrom](https://flashrom.org/)) over USB Serial/JTAG, bridging it to a
+hardware SPI bus. It lets a host machine flash/read SPI NOR chips through the
+ESP32-C3 acting as a USB-to-SPI programmer. `schematics/` (KiCad project in
+`schematics/kicad/`) and `enclosure/` describe the companion PCB/enclosure
+hardware; the Rust firmware is what you'll typically be asked to modify.
+
+## Language
+
+All documentation, code comments, commit messages and other text in this
+repository are written in English only, regardless of the language used in
+the conversation.
+
+## Build / lint / test / run
+
+Cargo workspace with two crates:
+
+- **root crate `esp-serprog-usb`** — the `no_std` firmware binary
+  `esp-serprog` (`riscv32imc-unknown-none-elf`, nightly toolchain selected in
+  `rust-toolchain.toml`). The target is preconfigured in `.cargo/config.toml`,
+  so plain `cargo` invocations from the repo root build for the device.
+- **`serprog-protocol/`** — `no_std` library with the transport/hardware-agnostic
+  serprog protocol logic. Its unit tests run on the host.
+
+```sh
+cargo build --release      # firmware, matches CI
+cargo fmt --all -- --check
+cargo clippy --all-features --workspace -- -D warnings
+cargo test -p serprog-protocol --target x86_64-unknown-linux-gnu   # host tests
+```
+
+Flashing/running on real hardware is done via `espflash` (configured as the
+cargo runner for the target in `.cargo/config.toml`):
+
+```sh
+cargo run --release   # builds and flashes+monitors via `espflash flash --monitor --chip esp32c3`
+```
+
+CI (`.github/workflows/rust_ci.yml`) runs all four commands above on nightly —
+keep changes clean against all of them.
+
+## Architecture
+
+Built on `esp-hal` + `esp-rtos` (embassy executor) async runtime.
+
+- **`serprog-protocol`** owns the protocol: `S_CMD_*`/ACK/NAK constants,
+  `BUF_SIZE` (4096, max SPI op length), and `SerProg<IO, HAL>::run()` — the
+  command loop (read command byte, act, respond). It is generic over the
+  transport (`embedded_io_async::Read + Write`) and a `ProgrammerHal` trait
+  (SPI in-place transfer, set-SPI-frequency returning the *actual* Hz set,
+  driver/power enable including settle delay). Protocol-level failures
+  (unknown command, zero or out-of-range frequency, unsupported bus, SPI op
+  with a zero-length write, an oversize write/read or a failed transfer) are
+  reported to the host as NAK — rejected SPI ops drain their payload first to
+  keep the stream in sync; `run()` only returns on a transport error (EOF
+  included), and the caller restarts the session. `S_CMD_O_SPIOP` reuses one
+  `spi_buf` for both phases of a full-duplex `transfer_in_place` and
+  overwrites the last TX byte with ACK so ACK + read data go out as one
+  contiguous write. Adding a new serprog command means adding both the
+  `S_CMD_*` arm *and* updating the `S_CMD_Q_CMDS` capability bitmask (its unit
+  test too). Tests at the bottom of `lib.rs` drive `run()` with scripted mock
+  IO/HAL — add cases for any protocol change.
+- **`src/bin/main.rs`** is board bring-up plus `EspHal` (the `ProgrammerHal`
+  impl): clock config, heap allocators (a 64 KiB heap in reclaimed RAM plus a
+  36 KiB general heap), timer group + `esp-rtos` scheduler start, SPI2 wiring
+  (SCK=GPIO7, MISO=GPIO6, MOSI=GPIO5, CS=GPIO10) with DMA, USB Serial/JTAG
+  init, and the active-low `power_en`/`buffer_en` GPIOs (GPIO0/GPIO1).
+  `EspHal::set_spi_frequency` rejects requests below the divider minimum
+  (~78 kHz), caps them at 40 MHz, and mirrors esp-hal's divider math to report
+  the actual clock. The SPI driver itself is placed in IRAM via
+  `ESP_HAL_CONFIG_PLACE_SPI_MASTER_DRIVER_IN_RAM` in `.cargo/config.toml`
+  (the command loop is generic cross-crate code, so it can't carry esp-hal's
+  `#[ram]`; throughput is USB-bound anyway).
+- `build.rs` is boilerplate from the `esp-hal` project template (adds the
+  `linkall.x` linker script and prints friendlier link-error hints); it isn't
+  specific to this project's logic.
