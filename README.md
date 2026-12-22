@@ -10,7 +10,8 @@ The repository also has a companion board for the ESP32-C3 SuperMini module
 ([schematic](schematics/esp-serprog.pdf),
 [interactive BOM](schematics/ibom.html), [gerbers](schematics/esp-serprog.zip),
 [KiCad project](schematics/kicad)) with switched target power and level
-shifters, and an [enclosure](enclosure) for it.
+shifters, and an [enclosure](enclosure) for it. The board can be ordered from its
+[PCBWay project page](https://www.pcbway.com/project/shareproject/ESP32_C3_USB_SPI_Flash_Programmer_flashrom_serprog_232f2578.html).
 
 <img src="docs/board-front.jpg" height="400" alt="Front of the board: the ESP32-C3 SuperMini module, the DediProg header J1 and the voltage jumper JP1"> <img src="docs/board-back.jpg" height="400" alt="Back of the board: the 1.8 V regulator, the level shifter and the power switch">
 
