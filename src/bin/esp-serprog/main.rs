@@ -240,6 +240,10 @@ impl Timer for EmbassyTimer {
     async fn delay_ms(&mut self, ms: u32) {
         embassy_time::Timer::after(Duration::from_millis(ms.into())).await;
     }
+
+    fn now_us(&mut self) -> u32 {
+        embassy_time::Instant::now().as_micros() as u32
+    }
 }
 
 impl ProgrammerHal for EspHal<'_> {

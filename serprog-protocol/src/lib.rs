@@ -26,6 +26,8 @@ pub const S_CMD_S_BUSTYPE: u8 = 0x12;
 pub const S_CMD_O_SPIOP: u8 = 0x13;
 pub const S_CMD_S_SPIFREQ: u8 = 0x14;
 pub const S_CMD_S_PINSTATE: u8 = 0x15;
+/// Experimental: not part of the serprog specification.
+pub const S_CMD_O_SPIPOLL: u8 = 0x19;
 
 pub const S_ACK: u8 = 0x06;
 pub const S_NAK: u8 = 0x15;
@@ -93,6 +95,10 @@ const COMMAND_TIMEOUT_MS: u32 = 700;
 /// powered off.
 const IDLE_TIMEOUT_MS: u32 = 10_000;
 
+/// The longest time [`S_CMD_O_SPIPOLL`] waits for the target, whatever the host
+/// asks for: a host that died in the meantime isn't noticed.
+const MAX_POLL_US: u32 = IDLE_TIMEOUT_MS * 1000;
+
 /// Error from a [`ProgrammerHal`] operation; reported to the host as a NAK.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HalError;
@@ -124,6 +130,23 @@ pub trait ProgrammerHal {
 pub trait Timer {
     /// Wait for `ms` milliseconds. The future may be dropped early.
     async fn delay_ms(&mut self, ms: u32);
+
+    /// A clock in microseconds, which wraps around.
+    fn now_us(&mut self) -> u32;
+}
+
+/// Let other tasks run.
+async fn yield_now() {
+    let mut yielded = false;
+    poll_fn(|cx| {
+        if yielded {
+            return Poll::Ready(());
+        }
+        yielded = true;
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await
 }
 
 /// Transport-level error; terminates the session. Recoverable protocol-level
@@ -360,6 +383,42 @@ where
         Ok(SpiOp::Done(unsent))
     }
 
+    /// Send `cmd` to the target and read a byte, until `(byte & mask) == value`.
+    /// Returns `false` if that takes longer than `timeout_us` or a transfer
+    /// fails. `buf` must have room for `cmd` and the byte.
+    async fn spi_poll(
+        &mut self,
+        cmd: &[u8],
+        mask: u8,
+        value: u8,
+        timeout_us: u32,
+        buf: &mut [u8],
+    ) -> bool {
+        let buf = &mut buf[..cmd.len() + 1];
+        let start = self.timer.now_us();
+        loop {
+            // Before the transfer, so that the last one starts after the
+            // timeout.
+            let expired = self.timer.now_us().wrapping_sub(start) >= timeout_us;
+            buf[..cmd.len()].copy_from_slice(cmd);
+            buf[cmd.len()] = 0;
+            self.hal.spi_select(true);
+            let result = self.hal.spi_transfer_in_place(buf).await;
+            self.hal.spi_select(false);
+            if result.is_err() {
+                return false;
+            }
+            if buf[cmd.len()] & mask == value {
+                return true;
+            }
+            if expired {
+                return false;
+            }
+            // Short transfers may complete without ever waiting.
+            yield_now().await;
+        }
+    }
+
     /// Fill `buf`. Returns `false` if no data arrives for `timeout_ms`; any
     /// received data restarts the timeout. `IO::read` must be cancel safe.
     async fn read_full(
@@ -433,7 +492,7 @@ where
                     // command flags, one bit per command
                     resp = &[
                         S_ACK, // ACK
-                        0x3f, 0x01, 0x3F, 0x00, // CMDs 0x00-0x05, 0x08, 0x10 - 0x15
+                        0x3f, 0x01, 0x3F, 0x02, // CMDs 0x00-0x05, 0x08, 0x10 - 0x15, 0x19
                         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
                         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
                         0x00, 0x00, 0x00, 0x00,
@@ -582,6 +641,36 @@ where
 
                     resp = &[S_ACK];
                 }
+                S_CMD_O_SPIPOLL => {
+                    // Repeat an SPI operation until the target is ready
+                    // Arguments: 1 byte: write_len, write_len bytes of data,
+                    // 1 byte: mask, 1 byte: value, 4 bytes: timeout in us
+                    // Response: ACK once a byte read after the data matches:
+                    // (byte & mask) == value, or NAK after the timeout
+                    let mut len: [u8; 1] = [0];
+                    if !self.read_args(&mut len).await? {
+                        continue 'session;
+                    }
+                    let write_len = usize::from(len[0]);
+                    let (args, poll_buf) = spi_buf.split_at_mut(BUF_SIZE);
+                    let args = &mut args[..write_len + 6];
+                    if !self.read_args(args).await? {
+                        continue 'session;
+                    }
+                    let (cmd, params) = args.split_at(write_len);
+                    let timeout_us =
+                        u32::from_le_bytes([params[2], params[3], params[4], params[5]])
+                            .min(MAX_POLL_US);
+
+                    if write_len != 0
+                        && !self.idle_power_off
+                        && self
+                            .spi_poll(cmd, params[0], params[1], timeout_us, poll_buf)
+                            .await
+                    {
+                        resp = &[S_ACK];
+                    }
+                }
                 _ => {
                     // Unknown command: NAK
                 }
@@ -613,7 +702,7 @@ mod tests {
     fn block_on<F: Future>(fut: F) -> F::Output {
         let mut cx = Context::from_waker(Waker::noop());
         let mut fut = pin!(fut);
-        for _ in 0..10 {
+        for _ in 0..100 {
             if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
                 return out;
             }
@@ -727,6 +816,8 @@ mod tests {
         /// RX bytes an SPI operation overwrites the buffer with; positions past
         /// the end are filled with 0xEE so stale-buffer reuse is detectable.
         spi_rx: Vec<u8>,
+        /// Replaces `spi_rx` after this many SPI operations.
+        spi_rx_after: Option<(usize, Vec<u8>)>,
         /// TX contents of each SPI operation (from select to deselect),
         /// captured before the RX overwrite.
         spi_tx_log: Vec<Vec<u8>>,
@@ -744,11 +835,18 @@ mod tests {
     struct MockTimer {
         /// Delays that were actually waited for.
         delays: Vec<u32>,
+        now_us: u32,
     }
 
     impl Timer for MockTimer {
         async fn delay_ms(&mut self, ms: u32) {
             self.delays.push(ms);
+        }
+
+        /// Every look at the clock takes 10 us.
+        fn now_us(&mut self) -> u32 {
+            self.now_us = self.now_us.wrapping_add(10);
+            self.now_us
         }
     }
 
@@ -759,6 +857,7 @@ mod tests {
                 freq_requests: Vec::new(),
                 spi_result: Ok(()),
                 spi_rx: Vec::new(),
+                spi_rx_after: None,
                 spi_tx_log: Vec::new(),
                 spi_transfers: Vec::new(),
                 spi_fail_at: None,
@@ -774,6 +873,12 @@ mod tests {
             assert_ne!(self.selected, select);
             self.selected = select;
             if select {
+                if let Some((_, rx)) = self
+                    .spi_rx_after
+                    .take_if(|(count, _)| *count == self.spi_tx_log.len())
+                {
+                    self.spi_rx = rx;
+                }
                 self.spi_tx_log.push(Vec::new());
             }
         }
@@ -848,11 +953,12 @@ mod tests {
         let (out, _) = run_session(&[S_CMD_Q_CMDS], MockHal::default());
         assert_eq!(out.len(), 33);
         assert_eq!(out[0], S_ACK);
-        // CMDs 0x00-0x05, 0x08, 0x10-0x15
+        // CMDs 0x00-0x05, 0x08, 0x10-0x15, 0x19
         assert_eq!(out[1], 0x3F);
         assert_eq!(out[2], 0x01);
         assert_eq!(out[3], 0x3F);
-        assert!(out[4..].iter().all(|&b| b == 0));
+        assert_eq!(out[4], 0x02);
+        assert!(out[5..].iter().all(|&b| b == 0));
     }
 
     #[test]
@@ -1281,5 +1387,69 @@ mod tests {
         assert_eq!(prog.hal.spi_transfers, [1455, 1452, 1193]);
         assert_eq!(prog.io.output[0], S_ACK);
         assert_eq!(prog.io.output[1..], spi_rx[4..]);
+    }
+
+    /// Wait for the WIP bit of the status register to clear.
+    fn poll_wip(timeout_us: u32) -> Vec<u8> {
+        let mut input = vec![S_CMD_O_SPIPOLL, 1, 0x05, 0x01, 0x00];
+        input.extend(timeout_us.to_le_bytes());
+        input
+    }
+
+    #[test]
+    fn spipoll_waits_for_the_target() {
+        let mut input = poll_wip(1_000);
+        input.push(S_CMD_SYNCNOP);
+        let hal = MockHal {
+            spi_rx: vec![0x00, 0x03],
+            // Busy for 3 polls. Only the WIP bit counts.
+            spi_rx_after: Some((3, vec![0x00, 0x02])),
+            ..MockHal::default()
+        };
+        let (out, hal) = run_session(&input, hal);
+        assert_eq!(out, [S_ACK, S_NAK, S_ACK]);
+        assert_eq!(hal.spi_tx_log, vec![vec![0x05, 0x00]; 4]);
+    }
+
+    #[test]
+    fn spipoll_times_out() {
+        for (timeout_us, polls) in [(0, 1), (100, 10)] {
+            let mut input = poll_wip(timeout_us);
+            input.push(S_CMD_SYNCNOP);
+            let hal = MockHal {
+                spi_rx: vec![0x00, 0x03],
+                ..MockHal::default()
+            };
+            let (out, hal) = run_session(&input, hal);
+            assert_eq!(out, [S_NAK, S_NAK, S_ACK]);
+            assert_eq!(hal.spi_tx_log.len(), polls);
+        }
+    }
+
+    #[test]
+    fn spipoll_naks_without_a_command() {
+        let input = [S_CMD_O_SPIPOLL, 0, 0x01, 0x00, 0, 0, 0, 0, S_CMD_SYNCNOP];
+        let (out, hal) = run_session(&input, MockHal::default());
+        assert_eq!(out, [S_NAK, S_NAK, S_ACK]);
+        assert!(hal.spi_tx_log.is_empty());
+    }
+
+    #[test]
+    fn spipoll_spi_error_naks() {
+        let hal = MockHal {
+            spi_result: Err(HalError),
+            ..MockHal::default()
+        };
+        let (out, _) = run_session(&poll_wip(1_000), hal);
+        assert_eq!(out, [S_NAK]);
+    }
+
+    #[test]
+    fn spipoll_naks_after_idle_power_off() {
+        let mut input = vec![S_CMD_S_PINSTATE, 1];
+        input.extend(poll_wip(1_000));
+        let (out, hal) = run_stalling_session(&input, &[2], MockHal::default());
+        assert_eq!(out, [S_ACK, S_NAK]);
+        assert!(hal.spi_tx_log.is_empty());
     }
 }

@@ -96,6 +96,10 @@ Built on `esp-hal` + `esp-rtos` (embassy executor) async runtime.
   `run()` takes `SessionParams`: the sizes that suit the transport, and
   `quiet_timeout_ms`, after which it returns `Ok` if the host is silent between
   commands and the target is off.
+  `S_CMD_O_SPIPOLL` (0x19) is our extension of the protocol, not agreed with
+  flashrom yet: it repeats an SPI operation until a status byte matches, so that
+  a patched flashrom can send many pages without waiting for responses. It gives
+  up after `IDLE_TIMEOUT_MS`.
 - **`src/bin/esp-serprog/net.rs`** is WiFi (`esp-radio`, station only) and the
   TCP socket (`embassy-net`, port 5000). The network comes from
   `SERPROG_WIFI_SSID`/`SERPROG_WIFI_PASSWORD` at build time; without an SSID
