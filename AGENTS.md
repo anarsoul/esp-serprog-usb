@@ -43,6 +43,11 @@ cargo runner for the target in `.cargo/config.toml`):
 cargo run --release   # builds and flashes+monitors via `espflash flash --monitor --chip esp32c3`
 ```
 
+Logs and panic backtraces go to UART0 (TX = GPIO21, 115200 baud) through
+`esp-log`, filtered by `ESP_LOG` from `.cargo/config.toml`. USB Serial/JTAG
+carries only the serprog stream, so the espflash monitor shows no firmware logs
+over USB.
+
 CI (`.github/workflows/rust_ci.yml`) runs all four commands above on the
 toolchain from `rust-toolchain.toml` — keep changes clean against all of them.
 
@@ -73,8 +78,9 @@ Built on `esp-hal` + `esp-rtos` (embassy executor) async runtime.
   (SCK=GPIO7, MISO=GPIO6, MOSI=GPIO5, CS=GPIO10) with DMA, USB Serial/JTAG
   init, and the active-low `power_en`/`buffer_en` GPIOs (GPIO0/GPIO1).
   `EspHal::set_spi_frequency` rejects requests below the divider minimum
-  (~78 kHz), caps them at 40 MHz, and mirrors esp-hal's divider math to report
-  the actual clock. The SPI driver itself is placed in IRAM via
+  (~78 kHz), caps them at 40 MHz, and mirrors esp-hal's divider math (highest
+  frequency not exceeding the request) to report the actual clock. The SPI
+  driver itself is placed in IRAM via
   `ESP_HAL_CONFIG_PLACE_SPI_MASTER_DRIVER_IN_RAM` in `.cargo/config.toml`
   (the command loop is generic cross-crate code, so it can't carry esp-hal's
   `#[ram]`; throughput is USB-bound anyway).

@@ -3,6 +3,8 @@ runner = "espflash flash --monitor --chip esp32c3"
 
 [env]
 ESP_HAL_CONFIG_PLACE_SPI_MASTER_DRIVER_IN_RAM = "true"
+# esp-log filter; panics are logged at the error level.
+ESP_LOG = "info"
 
 [build]
 rustflags = [

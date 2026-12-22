@@ -7,20 +7,17 @@ use esp_alloc as _;
 use esp_backtrace as _;
 use esp_hal::{
     clock::CpuClock,
-    dma::{DmaRxBuf, DmaTxBuf},
-    dma_buffers,
+    dma_rx_buffer, dma_tx_buffer,
     gpio::{Level, Output, OutputConfig},
-    interrupt::software::SoftwareInterruptControl,
     ram,
     spi::{
         Mode,
-        master::{self, SpiDmaBus},
+        master::{self, SpiDma},
     },
     time::Rate,
     timer::timg::TimerGroup,
-    usb_serial_jtag::UsbSerialJtag,
+    usb::usb_serial_jtag::{self, UsbSerialJtag},
 };
-use esp_println::println;
 use serprog_protocol::{BUF_SIZE, HalError, ProgrammerHal, SerProg};
 
 esp_bootloader_esp_idf::esp_app_desc!();
@@ -38,34 +35,21 @@ const MAX_SPI_CLOCK_HZ: u32 = 40_000_000;
 
 /// The SPI clock the hardware will actually produce for `target_hz`.
 ///
-/// Mirrors the divider search in esp-hal's `spi::master::Config::recalculate`
-/// (clock = APB / (pre * n), n in 2..=64, pre in 1..=16, nearest match,
-/// higher n preferred on ties), since esp-hal doesn't expose the result.
+/// Mirrors the divider search in esp-hal's `spi::master::Config::divider_pair`
+/// (clock = APB / (pre * n), n in 2..=64, pre in 1..=16, highest frequency not
+/// exceeding the target), since esp-hal doesn't expose the result.
 fn actual_spi_frequency(target_hz: u32) -> u32 {
-    let target = target_hz as i32;
-    let source = APB_CLOCK_HZ as i32;
+    let min_divider = APB_CLOCK_HZ.div_ceil(target_hz).max(2);
 
-    if target > (source / 4) * 3 {
-        // esp-hal uses the APB clock directly in this range.
-        return APB_CLOCK_HZ;
+    let mut divider = 16 * 64;
+    for pre in min_divider.div_ceil(64)..=16 {
+        divider = divider.min(pre * min_divider.div_ceil(pre).max(2));
     }
-
-    let mut best = source;
-    let mut best_err = i32::MAX;
-    for n in 2..=64 {
-        let pre = (((source / n) + target / 2) / target).clamp(1, 16);
-        let freq = source / (pre * n);
-        let err = (freq - target).abs();
-        if err <= best_err {
-            best_err = err;
-            best = freq;
-        }
-    }
-    best as u32
+    APB_CLOCK_HZ / divider
 }
 
 struct EspHal<'a> {
-    spi: SpiDmaBus<'a, esp_hal::Async>,
+    spi: SpiDma<'a, esp_hal::Async>,
     buffer_en: Output<'a>,
     power_en: Output<'a>,
 }
@@ -110,21 +94,20 @@ impl ProgrammerHal for EspHal<'_> {
 
 #[esp_rtos::main]
 async fn main(_spawner: Spawner) -> ! {
-    esp_println::logger::init_logger_from_env();
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
+    // UART0 (TX = GPIO21): USB Serial/JTAG carries the serprog stream.
+    esp_log::init_uart!(peripherals);
 
     // for alloc
     esp_alloc::heap_allocator!(#[ram(reclaimed)] size: 64 * 1024);
     esp_alloc::heap_allocator!(size: 36 * 1024);
 
     let timg0 = TimerGroup::new(peripherals.TIMG0);
-    let sw_int = SoftwareInterruptControl::new(peripherals.SW_INTERRUPT);
-    esp_rtos::start(timg0.timer0, sw_int.software_interrupt0);
+    esp_rtos::start(timg0.timer0);
 
-    let (dma_rx_buffer, rx_descriptors, dma_tx_buffer, tx_descriptors) = dma_buffers!(BUF_SIZE * 2);
-    let dma_rx_buf = DmaRxBuf::new(rx_descriptors, dma_rx_buffer).unwrap();
-    let dma_tx_buf = DmaTxBuf::new(tx_descriptors, dma_tx_buffer).unwrap();
+    let dma_rx_buf = dma_rx_buffer!(BUF_SIZE * 2).unwrap();
+    let dma_tx_buf = dma_tx_buffer!(BUF_SIZE * 2).unwrap();
 
     let spi = master::Spi::new(
         peripherals.SPI2,
@@ -141,7 +124,14 @@ async fn main(_spawner: Spawner) -> ! {
     .with_buffers(dma_rx_buf, dma_tx_buf)
     .into_async();
 
-    let usb_serial = UsbSerialJtag::new(peripherals.USB_DEVICE).into_async();
+    let usb_serial = UsbSerialJtag::new(
+        peripherals.USB_DEVICE,
+        peripherals.GPIO19,
+        peripherals.GPIO18,
+        usb_serial_jtag::Config::default(),
+    )
+    .unwrap()
+    .into_async();
 
     let config = OutputConfig::default();
 
@@ -159,6 +149,6 @@ async fn main(_spawner: Spawner) -> ! {
     loop {
         // run() only returns on a USB transport error; start a new session.
         let err = prog.run().await.unwrap_err();
-        println!("USB I/O error: {:?}; restarting serprog session", err);
+        log::error!("USB I/O error: {:?}; restarting serprog session", err);
     }
 }

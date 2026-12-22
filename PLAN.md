@@ -9,9 +9,9 @@ crate versions and has to be confirmed before changing anything.
 
 ## 0. Before starting
 
-- [ ] Commit the refactoring that currently sits in the index (the
+- [x] Commit the refactoring that currently sits in the index (the
       `serprog-protocol` split) so the migration starts from a clean tree.
-- [ ] Add `schematics/kicad/esp-serprog-backups/` to `.gitignore`.
+- [x] Add `schematics/kicad/esp-serprog-backups/` to `.gitignore`.
 
 ## 1. Migrate to a fresh toolchain and fresh dependencies
 
@@ -19,55 +19,52 @@ Done first: items 2–3 depend on the behaviour of the new esp-hal version.
 
 ### Toolchain
 
-- [ ] Pin a specific date in `rust-toolchain.toml` (`nightly-YYYY-MM-DD`)
-      instead of the floating `nightly`. The local toolchain is currently
-      `1.102.0-nightly (2026-11-12)`; pick a recent nightly the build passes
-      on.
-- [ ] CI: drop `toolchain: nightly` from the workflow and take the toolchain
+- [x] Pin the toolchain in `rust-toolchain.toml` instead of the floating
+      `nightly`: stable `1.100`.
+- [x] CI: drop `toolchain: nightly` from the workflow and take the toolchain
       from `rust-toolchain.toml`, so the version is defined in one place.
-- [ ] Raise `rust-version` in both `Cargo.toml` files to what the new
+- [x] Raise `rust-version` in both `Cargo.toml` files to what the new
       dependencies actually require.
-- [ ] Evaluate moving to stable: nightly seems to be needed only for
-      `-Z stack-protector=all` (verify). If so, decide which matters more.
-- [ ] Fix `CLAUDE.md`: it calls the toolchain "pinned"; make it match the
+- [x] Move to stable: nightly was needed only for `-Z stack-protector=all`,
+      which was dropped.
+- [x] Fix `CLAUDE.md`: it calls the toolchain "pinned"; make it match the
       outcome.
 
 ### Dependencies
 
-| Crate                    | Current | Latest                          |
+| Crate                    | Before  | After                           |
 | ------------------------ | ------- | ------------------------------- |
 | `esp-hal`                | 1.0.0   | 1.3.0                           |
 | `esp-rtos`               | 0.2.0   | 0.5.0                           |
 | `esp-bootloader-esp-idf` | 0.4.0   | 0.7.0                           |
 | `esp-alloc`              | 0.9.0   | 0.12.0                          |
 | `esp-backtrace`          | 0.18.1  | 0.21.0                          |
-| `esp-println`            | 0.16.1  | 0.19.0 (deprecated → `esp-log`) |
+| `esp-println`            | 0.16.1  | replaced by `esp-log` 0.1.0     |
 | `embassy-executor`       | 0.9.1   | 0.10.0                          |
 | `embassy-time`           | 0.5.0   | 0.5.2                           |
 | `embedded-io-async`      | 0.7.0   | 0.7.0                           |
 
-- [ ] Update versions and features in `Cargo.toml`, go through the
+- [x] Update versions and features in `Cargo.toml`, go through the
       changelog/migration guide of every esp crate, and fix the build
       (`main.rs`: initialization, `esp_rtos::start`, SPI/DMA,
       `UsbSerialJtag`, allocator macros).
-- [ ] `esp-println` is deprecated in favour of `esp-log`: migrate right away,
+- [x] `esp-println` is deprecated in favour of `esp-log`: migrate right away,
       together with item 3 (where diagnostics go).
-- [ ] Remove `static_cell` and `critical-section` from the dependencies if
+- [x] Remove `static_cell` and `critical-section` from the dependencies if
       they are still unused after the migration (they are unused now).
-- [ ] `Cargo.lock` has two versions of `embedded-io-async` (0.6.1 and
-      0.7.0) — check whether the duplicate goes away after the update.
-- [ ] Check that `ESP_HAL_CONFIG_PLACE_SPI_MASTER_DRIVER_IN_RAM` in
+- [x] `Cargo.lock` has two versions of `embedded-io-async` (0.6.1 and
+      0.7.0): the duplicate stays, esp-hal 1.3.0 depends on both.
+- [x] Check that `ESP_HAL_CONFIG_PLACE_SPI_MASTER_DRIVER_IN_RAM` in
       `.cargo/config.toml` still exists under that name.
-- [ ] Test on hardware: read the chip ID, read/write/verify a chip at
+- [x] Test on hardware: read the chip ID, read/write/verify a chip at
       several `spispeed` values.
 
 ## 2. SPI frequency (`S_SPIFREQ`)
 
 Problem: `actual_spi_frequency` in `src/bin/main.rs` mirrors the internal
-algorithm of esp-hal 1.0.0 ("nearest divider"). It can set a frequency
-*above* the requested one (35 MHz → 40 MHz), and esp-hal 1.3.0 already uses a
-different algorithm (`divider_pair`: the highest frequency not exceeding the
-target), so after item 1 the mirror would start lying to the host.
+algorithm of esp-hal. Item 1 synced it with esp-hal 1.3.0 (`divider_pair`: the
+highest frequency not exceeding the target), but the next change of that
+algorithm would make it lie to the host again.
 
 - [ ] Compute the divider ourselves: `div = ceil(APB / hz)`, honour the
       `n ∈ 2..=64`, `pre ∈ 1..=16` limits, derive the exact achievable
@@ -82,14 +79,10 @@ target), so after item 1 the mirror would start lying to the host.
 
 ## 3. Keep diagnostics out of the serprog stream
 
-Problem: `esp-println` is built with default features, including `auto` —
-output goes to USB Serial/JTAG when it is connected, i.e. into the same
-channel as the protocol. That covers the `println!` in `main.rs` and the
-panic backtrace.
+Problem: `esp-println` wrote to USB Serial/JTAG when it was connected, i.e.
+into the same channel as the protocol.
 
-- [ ] Route logs and backtraces to UART0 (disable default features, keep
-      `uart`; the equivalent setting when migrating to `esp-log`), or drop
-      the output entirely.
+- [x] Route logs and backtraces to UART0 (done in item 1 with `esp-log`).
 - [ ] Verify on hardware that a panic writes nothing to the USB stream.
 
 ## 4. Timeout inside a command
