@@ -54,6 +54,8 @@ fn linker_be_nice() {
 
     println!(
         "cargo:rustc-link-arg=--error-handling-script={}",
-        std::env::current_exe().unwrap().display()
+        std::env::current_exe()
+            .expect("the path of the build script is known")
+            .display()
     );
 }

@@ -1,12 +1,31 @@
 [workspace]
 members = ["serprog-protocol"]
 
+[workspace.lints.rust]
+dead_code_pub_in_binary = "warn"
+unsafe_code             = "deny"
+unused_must_use         = "warn"
+
+[workspace.lints.clippy]
+all      = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+
+# Statics are declared next to the code that uses them.
+items_after_statements = "allow"
+# Names like `timeout_ms` and `timeout_us` differ by their unit.
+similar_names = "allow"
+# The command loop is one function on purpose.
+too_many_lines = "allow"
+
 [package]
 edition      = "2024"
 license      = "MIT"
 name         = "esp-serprog-usb"
 rust-version = "1.100"
 version      = "0.1.0"
+
+[lints]
+workspace = true
 
 [[bin]]
 name = "esp-serprog"

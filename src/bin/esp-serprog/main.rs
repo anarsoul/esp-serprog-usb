@@ -176,18 +176,16 @@ impl ErrorType for Transport<'_> {
 
 impl Read for Transport<'_> {
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
-        match (self.active, &mut self.tcp) {
-            (Active::Tcp, Some(tcp)) => tcp.read(buf).await.map_err(TransportError::Tcp),
-            _ => {
-                if let Some(first) = buf.first_mut()
-                    && let Some(byte) = self.usb_first.take()
-                {
-                    *first = byte;
-                    return Ok(1);
-                }
-                self.usb.read(buf).await.map_err(TransportError::Usb)
-            }
+        if let (Active::Tcp, Some(tcp)) = (self.active, &mut self.tcp) {
+            return tcp.read(buf).await.map_err(TransportError::Tcp);
         }
+        if let Some(first) = buf.first_mut()
+            && let Some(byte) = self.usb_first.take()
+        {
+            *first = byte;
+            return Ok(1);
+        }
+        self.usb.read(buf).await.map_err(TransportError::Usb)
     }
 }
 
@@ -241,6 +239,7 @@ impl Timer for EmbassyTimer {
         embassy_time::Timer::after(Duration::from_millis(ms.into())).await;
     }
 
+    #[expect(clippy::cast_possible_truncation, reason = "the clock wraps around")]
     fn now_us(&mut self) -> u32 {
         embassy_time::Instant::now().as_micros() as u32
     }
@@ -287,6 +286,11 @@ impl ProgrammerHal for EspHal<'_> {
 ///
 /// The reset turns `power_en` and `buffer_en` back into inputs, and their
 /// pull-ups cut the power of the target.
+#[expect(
+    unsafe_code,
+    clippy::no_mangle_with_rust_abi,
+    reason = "esp-backtrace declares `custom_halt` with the Rust ABI and links to it by name"
+)]
 #[unsafe(no_mangle)]
 fn custom_halt() -> ! {
     // Let UART0 send the rest of the log: 128 bytes at 115200 baud.
@@ -305,7 +309,7 @@ async fn main(spawner: Spawner) -> ! {
     esp_rtos::start(timg0.timer0);
 
     let spi = master::Spi::new(peripherals.SPI2, spi_config(DEFAULT_SPI_CLOCK_HZ))
-        .unwrap()
+        .expect("the default SPI configuration is valid")
         .with_sck(peripherals.GPIO7)
         .with_miso(peripherals.GPIO6)
         .with_mosi(peripherals.GPIO5)
@@ -318,7 +322,7 @@ async fn main(spawner: Spawner) -> ! {
         peripherals.GPIO18,
         usb_serial_jtag::Config::default(),
     )
-    .unwrap()
+    .expect("the default USB Serial/JTAG configuration is valid")
     .into_async();
 
     let config = OutputConfig::default();
