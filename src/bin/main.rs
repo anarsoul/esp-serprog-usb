@@ -73,31 +73,29 @@ impl<'a> EspSerProg<'a> {
         }
     }
 
-    pub async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), core::convert::Infallible> {
+    pub async fn read_exact(&mut self, buf: &mut [u8]) {
         let mut bytes_read = 0;
 
         while bytes_read != buf.len() {
-            let res = self.usb_serial.read(&mut buf[bytes_read..]).await?;
+            let res = self.usb_serial.read(&mut buf[bytes_read..]).await.unwrap();
             bytes_read += res;
         }
-
-        Ok(())
     }
 
-    pub fn write_all(&mut self, buf: &[u8]) -> Result<(), core::convert::Infallible> {
-        self.usb_serial.write(buf)
+    pub fn write_all(&mut self, buf: &[u8]) {
+        self.usb_serial.write(buf).unwrap();
     }
 
     #[ram]
     pub async fn run(&mut self) {
+        // Double the buffer size to accommodate both write and read data.
+        // Declared once outside the loop so it's zeroed a single time rather
+        // than on every command.
+        let mut spi_buf: [u8; BUF_SIZE * 2] = [0; BUF_SIZE * 2];
+
         loop {
             let mut cmd: [u8; 1] = [0];
-            if self.read_exact(&mut cmd).await.is_err() {
-                println!("read error on cmd. EOF?");
-                continue;
-            }
-            // Double the buffer size to accommodate both write and read data
-            let mut spi_buf: [u8; BUF_SIZE * 2] = [0; BUF_SIZE * 2];
+            self.read_exact(&mut cmd).await;
             let mut resp: &[u8] = &[S_NAK]; // NAK by default
 
             // Echo back
@@ -115,7 +113,7 @@ impl<'a> EspSerProg<'a> {
                     // flags
                     resp = &[
                         S_ACK, // ACK
-                        0x3f, 0x01, 0xFF, 0x03, // CMDs 0x00-0x07, 0x08, 0x10 - 0x18
+                        0x3f, 0x01, 0x3F, 0x00, // CMDs 0x00-0x05, 0x08, 0x10 - 0x15
                         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
                         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
                         0x00, 0x00, 0x00, 0x00,
@@ -168,10 +166,7 @@ impl<'a> EspSerProg<'a> {
                     // Argument: 8 bit
                     // Response: ACK
                     let mut arg: [u8; 1] = [0];
-                    if self.read_exact(&mut arg).await.is_err() {
-                        println!("read error");
-                        continue;
-                    }
+                    self.read_exact(&mut arg).await;
 
                     resp = &[S_ACK];
                 }
@@ -180,23 +175,21 @@ impl<'a> EspSerProg<'a> {
                     // Arguments: 3 bytes: write_len, 3 bytes: read_len, write_len bytes of data
                     // Response: ACK + read_len bytes of data
                     let mut arg: [u8; 6] = [0; 6];
-                    if self.read_exact(&mut arg).await.is_err() {
-                        println!("read error");
-                        continue;
-                    }
+                    self.read_exact(&mut arg).await;
                     let write_len =
                         arg[0] as usize | ((arg[1] as usize) << 8) | ((arg[2] as usize) << 16);
                     let read_len =
                         arg[3] as usize | ((arg[4] as usize) << 8) | ((arg[5] as usize) << 16);
 
-                    if write_len > BUF_SIZE || read_len > BUF_SIZE {
+                    if write_len == 0 || write_len > BUF_SIZE || read_len > BUF_SIZE {
                         println!("argument is too large");
                         resp = &[S_NAK]; // NAK
                     } else {
-                        if self.read_exact(&mut spi_buf[0..write_len]).await.is_err() {
-                            println!("read error");
-                            continue;
-                        }
+                        self.read_exact(&mut spi_buf[0..write_len]).await;
+                        // spi_buf is only zeroed once (outside the loop), so
+                        // explicitly clear the read-phase dummy TX bytes to
+                        // avoid leaking data from a previous transfer.
+                        spi_buf[write_len..write_len + read_len].fill(0);
                         self.spi
                             .transfer_in_place_async(&mut spi_buf[0..(write_len + read_len)])
                             .await
@@ -209,10 +202,7 @@ impl<'a> EspSerProg<'a> {
                     // Set SPI clock speed
                     // Arguments: 4 bytes: requested speed in Hz (little endian)
                     let mut arg: [u8; 4] = [0; 4];
-                    if self.read_exact(&mut arg).await.is_err() {
-                        println!("read error");
-                        continue;
-                    }
+                    self.read_exact(&mut arg).await;
 
                     let speed = arg[0] as u32
                         | ((arg[1] as u32) << 8)
@@ -238,10 +228,7 @@ impl<'a> EspSerProg<'a> {
                     // Argument: 8 bit, 0 - disable, otherwise enable
                     // Response: ACK
                     let mut arg: [u8; 1] = [0];
-                    if self.read_exact(&mut arg).await.is_err() {
-                        println!("read error");
-                        continue;
-                    }
+                    self.read_exact(&mut arg).await;
                     if arg[0] != 0 {
                         //println!("enable drivers");
                         self.power_en.set_low();
@@ -261,10 +248,7 @@ impl<'a> EspSerProg<'a> {
                 }
             }
 
-            if self.write_all(resp).is_err() {
-                println!("write error");
-                continue;
-            }
+            self.write_all(resp);
         }
     }
 }
